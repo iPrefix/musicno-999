@@ -114,8 +114,7 @@ function trackDisplayName(track, queryFallback) {
 }
 
 function nowPlaying(track, requestedBy, queue) {
-  const queryFallback = queue?.metadata?.lastPlayQuery;
-  const label = queryFallback?.trim() || trackDisplayName(track, queryFallback);
+  const label = trackDisplayName(track, queue?.metadata?.lastPlayQuery);
   return `Play; ${label}${optionalByLine(requestedBy)}`;
 }
 

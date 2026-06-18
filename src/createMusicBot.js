@@ -146,7 +146,7 @@ async function createMusicBot(token, botName) {
         clearIdleTimer();
         forceHighQualityOpus(queue, botName);
         console.log(
-          `[${botName}] playerStart: "${queue.metadata?.lastPlayQuery || ar.trackDisplayName(track, queue.metadata?.lastPlayQuery)}" ${track?.url || ''}`,
+          `[${botName}] playerStart: "${ar.trackDisplayName(track, queue.metadata?.lastPlayQuery)}" ${track?.url || ''}`,
         );
         if (!queue.metadata?.channel) return;
         const who = ar.replyRequesterForTrack(queue, track, { clearPending: true });
