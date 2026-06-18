@@ -6,7 +6,7 @@ const musicHandler = require('./shared/musicHandler');
 const fleetRegistry = require('./shared/fleetRegistry');
 const ar = require('./shared/musicMessagesAr');
 const { patchYoutubeAutoplay } = require('./shared/patchYoutubeAutoplay');
-const { getYoutubeOpusStream } = require('./shared/youtubeOpusStream');
+const { resolveYoutubeStream } = require('./shared/youtubeResolveStream');
 const { registerWillAutoPlay } = require('./shared/autoplayPick');
 const { withMusicAudio, isNativeYoutubeStream, PLAY_VOLUME } = require('./shared/audioNodeOptions');
 const { forceHighQualityOpus } = require('./shared/opusQuality');
@@ -78,59 +78,25 @@ async function createMusicBot(token, botName) {
       // innertube.download path. Locally we prefer resilient FFmpeg first.
       const useNativeStream = isNativeYoutubeStream();
 
-      const youtubeOptions = {};
+      const youtubeOptions = {
+        createStream: async (track, extractor) =>
+          resolveYoutubeStream({
+            innertube: extractor.innertube,
+            track,
+            botName,
+          }),
+      };
       if (process.env.YOUTUBE_COOKIE && process.env.YOUTUBE_COOKIE.trim()) {
         youtubeOptions.cookie = process.env.YOUTUBE_COOKIE.trim();
         console.log(`[${botName}] YouTube cookie loaded (auth mode)`);
       }
-      const ytExtractor = await player.extractors.register(YoutubeExtractor, youtubeOptions);
+      await player.extractors.register(YoutubeExtractor, youtubeOptions);
 
-      if (useNativeStream) {
-        console.log(
-          `[${botName}] YouTube: native PoToken/SABR first, resilient FFmpeg fallback`,
-        );
-      } else {
-        console.log(
-          `[${botName}] YouTube: resilient FFmpeg first, native PoToken/SABR fallback`,
-        );
-      }
-
-      if (ytExtractor && typeof ytExtractor._stream === 'function') {
-        const builtinStream = ytExtractor._stream.bind(ytExtractor);
-        ytExtractor._stream = async (track) => {
-          const resilient = () =>
-            getYoutubeOpusStream(
-              ytExtractor.innertube,
-              track.url,
-              track.title,
-              botName,
-            );
-
-          const tryNative = async () => {
-            const stream = await builtinStream(track);
-            if (!stream) {
-              throw new Error('native stream returned empty (adaptive miss)');
-            }
-            return stream;
-          };
-
-          const primary = useNativeStream ? tryNative : resilient;
-          const fallback = useNativeStream ? resilient : tryNative;
-
-          try {
-            const stream = await primary();
-            console.log(`[${botName}] YouTube stream ready: ${track?.url || '?'}`);
-            return stream;
-          } catch (err) {
-            console.warn(
-              `[${botName}] YouTube primary stream failed (${err.message}); trying fallback`,
-            );
-            return fallback();
-          }
-        };
-      } else {
-        console.warn(`[${botName}] Could not wrap YouTube extractor stream — using library default`);
-      }
+      console.log(
+        useNativeStream
+          ? `[${botName}] YouTube: host chain (download → SABR → FFmpeg)`
+          : `[${botName}] YouTube: local chain (FFmpeg → download → SABR)`,
+      );
       await player.extractors.register(SoundCloudExtractor, {});
       console.log(`[${botName}] Extractors loaded`);
       patchYoutubeAutoplay();
@@ -178,7 +144,7 @@ async function createMusicBot(token, botName) {
         clearIdleTimer();
         forceHighQualityOpus(queue, botName);
         console.log(
-          `[${botName}] playerStart: "${ar.trackDisplayName(track, queue.metadata?.lastPlayQuery)}" ${track?.url || ''}`,
+          `[${botName}] playerStart: "${queue.metadata?.lastPlayQuery || ar.trackDisplayName(track, queue.metadata?.lastPlayQuery)}" ${track?.url || ''}`,
         );
         if (!queue.metadata?.channel) return;
         const who = ar.replyRequesterForTrack(queue, track, { clearPending: true });

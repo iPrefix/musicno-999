@@ -1,0 +1,331 @@
+/**
+ * YouTube SABR + PoToken streaming for datacenter hosts.
+ * Mirrors discord-player-youtubei's ServerAbrStream path (the one that works when
+ * direct googlevideo URLs are blocked). Used when adaptive streaming returns empty.
+ */
+const { PassThrough } = require('node:stream');
+const { JSDOM } = require('jsdom');
+const { createCanvas, ImageData } = require('@napi-rs/canvas');
+const { BG, buildURL, GOOG_API_KEY, USER_AGENT } = require('bgutils-js');
+const { SabrStream } = require('googlevideo/sabr-stream');
+const { buildSabrFormat, EnabledTrackTypes } = require('googlevideo/utils');
+const { YTNodes, Constants } = require('youtubei.js');
+const { extractYoutubeVideoId } = require('./youtubeCreateStreamUrl');
+
+const YOUTUBE_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
+const SABR_OPTIONS = {
+  audioQuality: 'AUDIO_QUALITY_MEDIUM',
+  enabledTrackTypes: EnabledTrackTypes.AUDIO_ONLY,
+};
+
+let domWindow;
+let initializationPromise = null;
+let botguardClient;
+let webPoMinter;
+let activeScriptId = null;
+let canvasPatched = false;
+
+function patchCanvasSupport(window) {
+  if (canvasPatched) return;
+  const HTMLCanvasElement = window.HTMLCanvasElement;
+  if (!HTMLCanvasElement) return;
+  Object.defineProperty(HTMLCanvasElement.prototype, '_napiCanvasState', {
+    configurable: true,
+    enumerable: false,
+    writable: true,
+    value: null,
+  });
+  HTMLCanvasElement.prototype.getContext = function getContext(type, options) {
+    if (type !== '2d') return null;
+    const width = Number.isFinite(this.width) && this.width > 0 ? this.width : 300;
+    const height = Number.isFinite(this.height) && this.height > 0 ? this.height : 150;
+    const state = this._napiCanvasState || {};
+    if (!state.canvas) state.canvas = createCanvas(width, height);
+    else if (state.canvas.width !== width || state.canvas.height !== height) {
+      state.canvas.width = width;
+      state.canvas.height = height;
+    }
+    state.context = state.canvas.getContext('2d', options);
+    this._napiCanvasState = state;
+    return state.context;
+  };
+  HTMLCanvasElement.prototype.toDataURL = function toDataURL(...args) {
+    if (!this._napiCanvasState?.canvas) {
+      this._napiCanvasState = {
+        canvas: createCanvas(
+          Number.isFinite(this.width) && this.width > 0 ? this.width : 300,
+          Number.isFinite(this.height) && this.height > 0 ? this.height : 150,
+        ),
+        context: null,
+      };
+    }
+    return this._napiCanvasState.canvas.toDataURL(...args);
+  };
+  if (!window.ImageData) window.ImageData = ImageData;
+  if (!Reflect.has(globalThis, 'ImageData')) {
+    Object.defineProperty(globalThis, 'ImageData', {
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value: ImageData,
+    });
+  }
+  canvasPatched = true;
+}
+
+function ensureDomEnvironment(userAgent) {
+  if (domWindow) return domWindow;
+  domWindow = new JSDOM('<!DOCTYPE html><html><head></head><body></body></html>', {
+    url: 'https://www.youtube.com/',
+    referrer: 'https://www.youtube.com/',
+    userAgent,
+  }).window;
+  for (const [key, value] of Object.entries({
+    window: domWindow,
+    document: domWindow.document,
+    location: domWindow.location,
+    origin: domWindow.origin,
+    navigator: domWindow.navigator,
+    HTMLElement: domWindow.HTMLElement,
+    atob: domWindow.atob,
+    btoa: domWindow.btoa,
+    crypto: domWindow.crypto,
+    performance: domWindow.performance,
+  })) {
+    if (!Reflect.has(globalThis, key)) {
+      Object.defineProperty(globalThis, key, {
+        configurable: true,
+        enumerable: false,
+        writable: true,
+        value,
+      });
+    }
+  }
+  if (!Reflect.has(globalThis, 'self')) {
+    Object.defineProperty(globalThis, 'self', {
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value: globalThis,
+    });
+  }
+  patchCanvasSupport(domWindow);
+  return domWindow;
+}
+
+function resetBotGuardState() {
+  try {
+    botguardClient?.shutdown?.();
+  } catch {
+    /* ignore */
+  }
+  if (activeScriptId && domWindow?.document) {
+    domWindow.document.getElementById(activeScriptId)?.remove();
+  }
+  botguardClient = undefined;
+  webPoMinter = undefined;
+  activeScriptId = null;
+  initializationPromise = null;
+}
+
+async function initializeBotGuard(innertube, { forceRefresh } = {}) {
+  if (forceRefresh) resetBotGuardState();
+  if (webPoMinter) return webPoMinter;
+  if (initializationPromise) return initializationPromise;
+
+  const userAgent = innertube.session.context.client.userAgent || USER_AGENT;
+  ensureDomEnvironment(userAgent);
+
+  initializationPromise = (async () => {
+    const challenge = (await innertube.getAttestationChallenge('ENGAGEMENT_TYPE_UNBOUND'))?.bg_challenge;
+    if (!challenge) throw new Error('Failed to retrieve BotGuard challenge.');
+
+    const interpreterUrl =
+      challenge.interpreter_url?.private_do_not_access_or_else_trusted_resource_url_wrapped_value;
+    if (!interpreterUrl) throw new Error('BotGuard challenge did not provide an interpreter URL.');
+
+    if (!domWindow.document.getElementById(interpreterUrl)) {
+      const interpreterJavascript = await (
+        await fetch(`https:${interpreterUrl}`, { headers: { 'user-agent': userAgent } })
+      ).text();
+      if (!interpreterJavascript) throw new Error('Failed to download BotGuard interpreter script.');
+      const script = domWindow.document.createElement('script');
+      script.type = 'text/javascript';
+      script.id = interpreterUrl;
+      script.textContent = interpreterJavascript;
+      domWindow.document.head.appendChild(script);
+      activeScriptId = script.id;
+      new domWindow.Function(interpreterJavascript).call(domWindow);
+    }
+
+    botguardClient = await BG.BotGuardClient.create({
+      program: challenge.program,
+      globalName: challenge.global_name,
+      globalObj: globalThis,
+    });
+
+    const webPoSignalOutput = [];
+    const botguardSnapshot = await botguardClient.snapshot({ webPoSignalOutput });
+    const integrityToken = (
+      await (
+        await fetch(buildURL('GenerateIT', true), {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json+protobuf',
+            'x-goog-api-key': GOOG_API_KEY,
+            'x-user-agent': 'grpc-web-javascript/0.1',
+            'user-agent': userAgent,
+          },
+          body: JSON.stringify([YOUTUBE_REQUEST_KEY, botguardSnapshot]),
+        })
+      ).json()
+    )?.[0];
+
+    if (typeof integrityToken !== 'string') {
+      throw new Error('BotGuard integrity token generation failed.');
+    }
+
+    webPoMinter = await BG.WebPoMinter.create({ integrityToken }, webPoSignalOutput);
+    return webPoMinter;
+  })()
+    .catch((error) => {
+      resetBotGuardState();
+      throw error;
+    })
+    .finally(() => {
+      initializationPromise = null;
+    });
+
+  return initializationPromise;
+}
+
+async function getWebPoMinter(innertube, options = {}) {
+  const minter = await initializeBotGuard(innertube, options);
+  return {
+    generatePlaceholder(binding) {
+      if (!binding) throw new Error('Content binding is required to mint a WebPo Token');
+      return BG.PoToken.generateColdStartToken(binding);
+    },
+    async mint(binding) {
+      if (!binding) throw new Error('Content binding is required to mint a WebPo Token');
+      return minter.mintAsWebsafeString(binding);
+    },
+  };
+}
+
+function toNodeReadable(webStream) {
+  const nodeStream = new PassThrough();
+  const reader = webStream.getReader();
+  (async () => {
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          if (!nodeStream.write(Buffer.from(value))) {
+            await new Promise((res) => nodeStream.once('drain', res));
+          }
+        }
+      }
+    } finally {
+      nodeStream.end();
+    }
+  })();
+  return nodeStream;
+}
+
+/**
+ * @returns {Promise<import('node:stream').Readable>}
+ */
+async function createYoutubeSabrStream(innertube, trackUrl, botName) {
+  const videoId = extractYoutubeVideoId(trackUrl);
+  if (!videoId) throw new Error('Invalid YouTube URL for SABR: ' + trackUrl);
+
+  let accountInfo = null;
+  try {
+    accountInfo = await innertube.account.getInfo();
+  } catch {
+    /* logged-out / cookieless is OK */
+  }
+
+  const dataSyncId =
+    accountInfo?.contents?.contents?.[0]?.endpoint?.payload?.supportedTokens?.[2]?.datasyncIdToken
+      ?.datasyncIdToken ?? innertube.session.context.client.visitorData;
+
+  const minter = await getWebPoMinter(innertube);
+  const contentPoToken = await minter.mint(videoId);
+  const poToken = await minter.mint(dataSyncId);
+
+  const playerResponse = await new YTNodes.NavigationEndpoint({
+    watchEndpoint: { videoId },
+  }).call(innertube.actions, {
+    playbackContext: {
+      contentPlaybackContext: {
+        vis: 0,
+        splay: false,
+        lactMilliseconds: '-1',
+        signatureTimestamp: innertube.session.player?.signature_timestamp,
+      },
+    },
+    contentCheckOk: true,
+    racyCheckOk: true,
+    serviceIntegrityDimensions: { poToken: contentPoToken },
+    parse: true,
+  });
+
+  const serverAbrStreamingUrl = await innertube.session.player?.decipher(
+    playerResponse.streaming_data?.server_abr_streaming_url,
+  );
+  const videoPlaybackUstreamerConfig =
+    playerResponse.player_config?.media_common_config?.media_ustreamer_request_config
+      ?.video_playback_ustreamer_config;
+
+  if (!videoPlaybackUstreamerConfig) throw new Error('SABR ustreamerConfig not found');
+  if (!serverAbrStreamingUrl) throw new Error('SABR serverAbrStreamingUrl not found');
+
+  const sabrFormats =
+    playerResponse.streaming_data?.adaptive_formats?.map(buildSabrFormat) || [];
+
+  const serverAbrStream = new SabrStream({
+    fetch: innertube.session.http.fetch_function,
+    formats: sabrFormats,
+    serverAbrStreamingUrl,
+    videoPlaybackUstreamerConfig,
+    poToken,
+    clientInfo: {
+      clientName: parseInt(Constants.CLIENT_NAME_IDS[innertube.session.context.client.clientName]),
+      clientVersion: innertube.session.context.client.clientVersion,
+    },
+  });
+
+  let protectionFailureCount = 0;
+  let lastStatus = null;
+  serverAbrStream.on('streamProtectionStatusUpdate', async (statusUpdate) => {
+    if (statusUpdate.status !== lastStatus) lastStatus = statusUpdate.status;
+    if (statusUpdate.status === 2) {
+      protectionFailureCount = Math.min(protectionFailureCount + 1, 10);
+      try {
+        const rotationMinter = await getWebPoMinter(innertube, {
+          forceRefresh: protectionFailureCount >= 3,
+        });
+        serverAbrStream.setPoToken(rotationMinter.generatePlaceholder(videoId));
+        serverAbrStream.setPoToken(await rotationMinter.mint(videoId));
+      } catch (err) {
+        if (protectionFailureCount === 1 || protectionFailureCount % 5 === 0) {
+          console.warn(`[${botName}] SABR PoToken rotation failed:`, err.message);
+        }
+      }
+    } else if (statusUpdate.status === 3) {
+      console.warn(`[${botName}] SABR stream protection rejected token — resetting BotGuard`);
+      resetBotGuardState();
+    } else {
+      protectionFailureCount = 0;
+    }
+  });
+
+  const { audioStream } = await serverAbrStream.start(SABR_OPTIONS);
+  console.log(`[${botName}] SABR stream started for ${videoId}`);
+  return toNodeReadable(audioStream);
+}
+
+module.exports = { createYoutubeSabrStream, resetBotGuardState };

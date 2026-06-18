@@ -62,6 +62,7 @@ const GENERIC_TITLES = new Set([
   'unknown',
   'audio',
   'video',
+  'by',
 ]);
 
 function isGenericTitle(s) {
@@ -89,6 +90,9 @@ function trackDisplayName(track, queryFallback) {
   const title = textish(track.title);
   if (title && !isGenericTitle(title)) return title;
 
+  const q = textish(queryFallback);
+  if (q && q.length >= 2) return q;
+
   const desc = textish(track.description);
   if (desc) {
     const first = desc.split(/\r?\n/)[0].trim();
@@ -106,15 +110,13 @@ function trackDisplayName(track, queryFallback) {
     /* ignore */
   }
 
-  const q = textish(queryFallback);
-  if (q && q.length >= 2) return q;
-
   return title || 'Unknown track';
 }
 
 function nowPlaying(track, requestedBy, queue) {
   const queryFallback = queue?.metadata?.lastPlayQuery;
-  return `Play; ${trackDisplayName(track, queryFallback)}${optionalByLine(requestedBy)}`;
+  const label = queryFallback?.trim() || trackDisplayName(track, queryFallback);
+  return `Play; ${label}${optionalByLine(requestedBy)}`;
 }
 
 /** User queued another track while something is already playing (`p` / slash). */
