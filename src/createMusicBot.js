@@ -34,6 +34,7 @@ async function createMusicBot(token, botName) {
   // single forced 128 kbps Opus encode, not from skipping FFmpeg.
   const player = new Player(client, {
     connectionTimeout: 60_000,
+    ...(process.env.PLAYER_DEBUG === '1' ? { debug: true } : {}),
   });
 
   await new Promise((resolve, reject) => {
@@ -71,17 +72,10 @@ async function createMusicBot(token, botName) {
       // Register extractors. YOUTUBE_COOKIE (if set in .env) is forwarded to
       // InnerTube so the host gets a browser-like, logged-in response.
       //
-      // Two YouTube streaming modes, chosen by USE_NATIVE_STREAM:
-      //
-      //   USE_NATIVE_STREAM=1  → HOST / DATACENTER mode. Leave the library's
-      //     built-in YouTube streamer in place untouched. It mints a PoToken
-      //     (via bgutils-js) and uses SABR — the only path YouTube still serves
-      //     to hosting IPs (Bot-Hosting.net etc.). This is the setting that makes
-      //     playback work on a blocked datacenter host.
-      //
-      //   unset (default)      → LOCAL / RESIDENTIAL mode. Wrap the streamer so
-      //     OUR clean resilient-FFmpeg path is used (best audio), with the native
-      //     PoToken streamer kept as a fallback if a direct URL can't be resolved.
+      // Streaming: always wrap the library streamer. On datacenter hosts the
+      // built-in "adaptive" step can return an empty stream without trying SABR
+      // (library quirk) — we detect that and fall back to our resilient FFmpeg /
+      // innertube.download path. Locally we prefer resilient FFmpeg first.
       const useNativeStream = isNativeYoutubeStream();
 
       const youtubeOptions = {};
@@ -93,27 +87,47 @@ async function createMusicBot(token, botName) {
 
       if (useNativeStream) {
         console.log(
-          `[${botName}] YouTube: NATIVE streaming mode (PoToken/SABR) — for hosted/datacenter IPs`,
+          `[${botName}] YouTube: native PoToken/SABR first, resilient FFmpeg fallback`,
         );
-      } else if (ytExtractor && typeof ytExtractor._stream === 'function') {
+      } else {
+        console.log(
+          `[${botName}] YouTube: resilient FFmpeg first, native PoToken/SABR fallback`,
+        );
+      }
+
+      if (ytExtractor && typeof ytExtractor._stream === 'function') {
         const builtinStream = ytExtractor._stream.bind(ytExtractor);
         ytExtractor._stream = async (track) => {
-          try {
-            return await getYoutubeOpusStream(
+          const resilient = () =>
+            getYoutubeOpusStream(
               ytExtractor.innertube,
               track.url,
               track.title,
               botName,
             );
+
+          const tryNative = async () => {
+            const stream = await builtinStream(track);
+            if (!stream) {
+              throw new Error('native stream returned empty (adaptive miss)');
+            }
+            return stream;
+          };
+
+          const primary = useNativeStream ? tryNative : resilient;
+          const fallback = useNativeStream ? resilient : tryNative;
+
+          try {
+            const stream = await primary();
+            console.log(`[${botName}] YouTube stream ready: ${track?.url || '?'}`);
+            return stream;
           } catch (err) {
             console.warn(
-              `[${botName}] resilient stream failed (${err.message}); ` +
-                'falling back to YouTube PoToken streamer',
+              `[${botName}] YouTube primary stream failed (${err.message}); trying fallback`,
             );
-            return builtinStream(track);
+            return fallback();
           }
         };
-        console.log(`[${botName}] YouTube: resilient FFmpeg mode (clean) with native fallback`);
       } else {
         console.warn(`[${botName}] Could not wrap YouTube extractor stream — using library default`);
       }
@@ -163,10 +177,13 @@ async function createMusicBot(token, botName) {
       player.events.on('playerStart', (queue, track) => {
         clearIdleTimer();
         forceHighQualityOpus(queue, botName);
+        console.log(
+          `[${botName}] playerStart: "${ar.trackDisplayName(track, queue.metadata?.lastPlayQuery)}" ${track?.url || ''}`,
+        );
         if (!queue.metadata?.channel) return;
         const who = ar.replyRequesterForTrack(queue, track, { clearPending: true });
         queue.metadata.channel
-          .send(ar.nowPlaying(track, who))
+          .send(ar.nowPlaying(track, who, queue))
           .catch((err) => console.error(`[${botName}] playerStart send:`, err.message));
       });
 
@@ -190,9 +207,13 @@ async function createMusicBot(token, botName) {
         }
       });
 
-      player.events.on('playerError', (queue, error) => {
-        console.error(`[${botName}] Player Error:`, error);
-        queue.metadata?.channel?.send(ar.playerError(error.message));
+      player.events.on('playerError', (queue, error, track) => {
+        console.error(
+          `[${botName}] Player Error:`,
+          error?.message || error,
+          track?.url || '',
+        );
+        queue.metadata?.channel?.send(ar.playerError(error?.message || String(error)));
       });
 
       player.events.on('error', (queue, error) => {

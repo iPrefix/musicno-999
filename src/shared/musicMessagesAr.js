@@ -41,6 +41,7 @@ function textish(v) {
   if (v == null || v === '') return '';
   if (typeof v === 'string') return v.trim();
   if (typeof v === 'object') {
+    if (typeof v.name === 'string' && v.name.trim()) return v.name.trim();
     if (typeof v.simple_text === 'string') return v.simple_text.trim();
     if (Array.isArray(v.runs)) {
       return v.runs.map((r) => (r && r.text) || '').join('').trim();
@@ -69,8 +70,11 @@ function isGenericTitle(s) {
 }
 
 /** Best-effort title for replies (autoplay sometimes leaves generic "YouTube"). */
-function trackDisplayName(track) {
-  if (!track) return 'Unknown track';
+function trackDisplayName(track, queryFallback) {
+  if (!track) {
+    const q = textish(queryFallback);
+    return q && q.length >= 2 ? q : 'Unknown track';
+  }
   const raw = track.raw;
   const fromRaw =
     raw &&
@@ -102,11 +106,15 @@ function trackDisplayName(track) {
     /* ignore */
   }
 
+  const q = textish(queryFallback);
+  if (q && q.length >= 2) return q;
+
   return title || 'Unknown track';
 }
 
-function nowPlaying(track, requestedBy) {
-  return `Play; ${trackDisplayName(track)}${optionalByLine(requestedBy)}`;
+function nowPlaying(track, requestedBy, queue) {
+  const queryFallback = queue?.metadata?.lastPlayQuery;
+  return `Play; ${trackDisplayName(track, queryFallback)}${optionalByLine(requestedBy)}`;
 }
 
 /** User queued another track while something is already playing (`p` / slash). */

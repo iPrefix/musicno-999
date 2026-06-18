@@ -227,6 +227,7 @@ async function executeOneLine(message, client, player, contentLine) {
 
         playPayload.nodeOptions.metadata = {
           channel: replyChannel,
+          lastPlayQuery: query,
           ...(addWhilePlaying
             ? { suppressQueuedTrackAddReply: true, pendingUserTaggedPlay: true }
             : {}),

@@ -100,6 +100,7 @@ async function createControlBot(token) {
 
       const metadata = {
         channel: interaction.channel,
+        lastPlayQuery: query,
         ...(addWhilePlaying
           ? { suppressQueuedTrackAddReply: true, pendingUserTaggedPlay: true }
           : {}),
