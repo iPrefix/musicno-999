@@ -17,7 +17,7 @@
 
 const { spawn } = require('node:child_process');
 const { Readable, Transform } = require('node:stream');
-const { resolveFfmpegPath } = require('./ffmpegPath');
+const { resolveFfmpegPath, ffmpegReconnectArgs } = require('./ffmpegPath');
 const { loadYoutubeCookie, resolveCookieFilePath, cookieFileExists } = require('./youtubeCookie');
 const ffmpegPath = resolveFfmpegPath();
 
@@ -80,11 +80,7 @@ function buildYoutubeFfmpegArgs(url) {
     '-hide_banner',
     '-loglevel', 'warning',
     // Resilient HTTP input — the part discord-player's default path lacks.
-    '-reconnect', '1',
-    '-reconnect_streamed', '1',
-    '-reconnect_on_network_error', '1',
-    '-reconnect_on_http_error', '4xx,5xx',
-    '-reconnect_delay_max', '2', // retry fast so a reconnect fits inside the jitter buffer
+    ...ffmpegReconnectArgs({ delayMax: 2 }),
     '-rw_timeout', '15000000', // 15s — abandon a truly dead connection
     '-user_agent', 'Mozilla/5.0',
     '-i', url,

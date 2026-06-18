@@ -1,6 +1,6 @@
 const { spawn } = require('child_process');
 const { Transform } = require('stream');
-const { resolveFfmpegPath } = require('./ffmpegPath');
+const { resolveFfmpegPath, ffmpegReconnectArgs } = require('./ffmpegPath');
 const ffmpegPath = resolveFfmpegPath();
 const { BaseExtractor, Track, StreamType, QueryType } = require('discord-player');
 
@@ -81,11 +81,7 @@ function buildFfmpegArgs(url, isLive) {
     '-hide_banner',
     '-loglevel', 'warning',
     // HTTP input behavior — survive transient server hiccups instead of dying.
-    '-reconnect', '1',
-    '-reconnect_streamed', '1',
-    '-reconnect_on_network_error', '1',
-    '-reconnect_on_http_error', '4xx,5xx',
-    '-reconnect_delay_max', '8',
+    ...ffmpegReconnectArgs(),
     '-rw_timeout', '15000000', // 15s — kills hung mirrors
     '-fflags', '+discardcorrupt',
     '-err_detect', 'ignore_err',
