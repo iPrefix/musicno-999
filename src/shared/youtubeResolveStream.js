@@ -9,8 +9,18 @@ const {
   tryDownloadStream,
   getYoutubeBufferedStream,
 } = require('./youtubeCreateStreamUrl');
-const { createYoutubeSabrStream } = require('./youtubeSabrStream');
+const { createYoutubeSabrStream, ensureYoutubePlayer, getWebPoMinter } = require('./youtubeSabrStream');
+const { tryAdaptivePoStream } = require('./youtubeAdaptiveStream');
+const { waitForStreamData } = require('./streamWatchdog');
 const { isNativeYoutubeStream } = require('./audioNodeOptions');
+
+async function mintVisitorPoToken(innertube) {
+  const accountInfo = await innertube.account.getInfo().catch(() => null);
+  const dataSyncId =
+    accountInfo?.contents?.contents?.[0]?.endpoint?.payload?.supportedTokens?.[2]?.datasyncIdToken
+      ?.datasyncIdToken ?? innertube.session.context.client.visitorData;
+  return (await getWebPoMinter(innertube)).mint(dataSyncId);
+}
 
 /**
  * @param {object} opts
@@ -25,18 +35,34 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
     throw new Error('Could not extract video ID from: ' + track.url);
   }
 
+  await ensureYoutubePlayer(innertube, videoId);
+  let poToken;
+  try {
+    poToken = await mintVisitorPoToken(innertube);
+  } catch (err) {
+    console.warn(`[${botName}] PoToken mint failed (continuing without):`, err.message);
+  }
+
   const onHost = isNativeYoutubeStream();
   /** @type {Array<[string, () => Promise<import('node:stream').Readable|null>]>} */
   const steps = onHost
     ? [
-        ['innertube.download', () => tryDownloadStream(innertube, videoId)],
         ['SABR (PoToken)', () => createYoutubeSabrStream(innertube, track.url, botName)],
+        ['Adaptive PoToken', () => tryAdaptivePoStream(innertube, track.url, botName)],
+        [
+          'innertube.download',
+          () => tryDownloadStream(innertube, videoId, { poToken, botName }),
+        ],
         ['resilient FFmpeg', () => getYoutubeBufferedStream(innertube, videoId, track.title)],
       ]
     : [
         ['resilient FFmpeg', () => getYoutubeBufferedStream(innertube, videoId, track.title)],
-        ['innertube.download', () => tryDownloadStream(innertube, videoId)],
         ['SABR (PoToken)', () => createYoutubeSabrStream(innertube, track.url, botName)],
+        ['Adaptive PoToken', () => tryAdaptivePoStream(innertube, track.url, botName)],
+        [
+          'innertube.download',
+          () => tryDownloadStream(innertube, videoId, { poToken, botName }),
+        ],
       ];
 
   const errors = [];
@@ -44,9 +70,12 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
     try {
       const stream = await fn();
       if (!stream) {
-        errors.push(`${label}: returned empty`);
+        const msg = `${label}: returned empty`;
+        errors.push(msg);
+        console.warn(`[${botName}] YouTube ${msg}`);
         continue;
       }
+      await waitForStreamData(stream, 12_000, label);
       console.log(`[${botName}] YouTube stream via ${label}: ${track.url}`);
       return stream;
     } catch (err) {

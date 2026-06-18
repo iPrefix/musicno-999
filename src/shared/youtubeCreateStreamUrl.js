@@ -191,7 +191,7 @@ const INNERTUBE_CLIENTS = [
 
 // Clients that have proven reliable for the .download() fallback (audio-only,
 // no cipher headaches). We iterate through them if the first one fails.
-const DOWNLOAD_CLIENTS = ['ANDROID', 'IOS', 'WEB'];
+const DOWNLOAD_CLIENTS = ['ANDROID_VR', 'MWEB', 'WEB_EMBEDDED', 'ANDROID', 'IOS', 'WEB'];
 
 function hasDirectUrl(f) {
   return f && typeof f.url === 'string' && f.url.length > 10;
@@ -254,21 +254,28 @@ async function resolveUrlForClient(innertube, videoId, client) {
  * Try every client in DOWNLOAD_CLIENTS until innertube.download() succeeds.
  * Returns a Node Readable suitable for discord-player's createStream.
  */
-async function tryDownloadStream(innertube, videoId) {
+async function tryDownloadStream(innertube, videoId, opts = {}) {
+  const { poToken, botName } = opts;
   for (const client of DOWNLOAD_CLIENTS) {
     try {
       const stream = await innertube.download(videoId, {
         type: 'audio',
         quality: 'best',
         client,
+        ...(poToken ? { po_token: poToken } : {}),
       });
       if (!stream) continue;
       // youtubei.js returns a WHATWG ReadableStream — discord-player wants a
       // node:stream.Readable. Convert if necessary.
       if (typeof stream.pipe === 'function') return stream;
       if (typeof Readable.fromWeb === 'function') return Readable.fromWeb(stream);
-    } catch {
-      /* try next client */
+    } catch (err) {
+      if (botName) {
+        console.warn(
+          `[${botName}] innertube.download(${client}) failed:`,
+          err?.message || err,
+        );
+      }
     }
   }
   return null;

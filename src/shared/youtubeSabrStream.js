@@ -3,6 +3,7 @@
  * Mirrors discord-player-youtubei's ServerAbrStream path (the one that works when
  * direct googlevideo URLs are blocked). Used when adaptive streaming returns empty.
  */
+require('discord-player-youtubei');
 const { PassThrough } = require('node:stream');
 const { JSDOM } = require('jsdom');
 const { createCanvas, ImageData } = require('@napi-rs/canvas');
@@ -234,58 +235,32 @@ function toNodeReadable(webStream) {
   return nodeStream;
 }
 
-/**
- * @returns {Promise<import('node:stream').Readable>}
- */
-async function createYoutubeSabrStream(innertube, trackUrl, botName) {
-  const videoId = extractYoutubeVideoId(trackUrl);
-  if (!videoId) throw new Error('Invalid YouTube URL for SABR: ' + trackUrl);
-
-  let accountInfo = null;
-  try {
-    accountInfo = await innertube.account.getInfo();
-  } catch {
-    /* logged-out / cookieless is OK */
+async function ensureYoutubePlayer(innertube, videoId) {
+  if (!innertube.session.player) {
+    await innertube.getBasicInfo(videoId).catch(() => {});
   }
+  if (!innertube.session.player) {
+    throw new Error('YouTube player JS unavailable (retrieve_player failed on this host)');
+  }
+}
 
-  const dataSyncId =
-    accountInfo?.contents?.contents?.[0]?.endpoint?.payload?.supportedTokens?.[2]?.datasyncIdToken
-      ?.datasyncIdToken ?? innertube.session.context.client.visitorData;
+async function decipherStreamingUrl(innertube, rawUrl) {
+  if (rawUrl == null || rawUrl === '') return null;
+  if (!innertube.session.player) {
+    throw new Error('No YouTube player available for URL decipher');
+  }
+  try {
+    return await innertube.session.player.decipher(rawUrl);
+  } catch (err) {
+    if (typeof rawUrl === 'string' && rawUrl.startsWith('http')) {
+      return rawUrl;
+    }
+    throw err;
+  }
+}
 
-  const minter = await getWebPoMinter(innertube);
-  const contentPoToken = await minter.mint(videoId);
-  const poToken = await minter.mint(dataSyncId);
-
-  const playerResponse = await new YTNodes.NavigationEndpoint({
-    watchEndpoint: { videoId },
-  }).call(innertube.actions, {
-    playbackContext: {
-      contentPlaybackContext: {
-        vis: 0,
-        splay: false,
-        lactMilliseconds: '-1',
-        signatureTimestamp: innertube.session.player?.signature_timestamp,
-      },
-    },
-    contentCheckOk: true,
-    racyCheckOk: true,
-    serviceIntegrityDimensions: { poToken: contentPoToken },
-    parse: true,
-  });
-
-  const serverAbrStreamingUrl = await innertube.session.player?.decipher(
-    playerResponse.streaming_data?.server_abr_streaming_url,
-  );
-  const videoPlaybackUstreamerConfig =
-    playerResponse.player_config?.media_common_config?.media_ustreamer_request_config
-      ?.video_playback_ustreamer_config;
-
-  if (!videoPlaybackUstreamerConfig) throw new Error('SABR ustreamerConfig not found');
-  if (!serverAbrStreamingUrl) throw new Error('SABR serverAbrStreamingUrl not found');
-
-  const sabrFormats =
-    playerResponse.streaming_data?.adaptive_formats?.map(buildSabrFormat) || [];
-
+async function startSabrFromConfig(innertube, videoId, botName, config) {
+  const { serverAbrStreamingUrl, videoPlaybackUstreamerConfig, sabrFormats, poToken } = config;
   const serverAbrStream = new SabrStream({
     fetch: innertube.session.http.fetch_function,
     formats: sabrFormats,
@@ -328,4 +303,92 @@ async function createYoutubeSabrStream(innertube, trackUrl, botName) {
   return toNodeReadable(audioStream);
 }
 
-module.exports = { createYoutubeSabrStream, resetBotGuardState };
+/**
+ * @returns {Promise<import('node:stream').Readable>}
+ */
+async function createYoutubeSabrStream(innertube, trackUrl, botName) {
+  const videoId = extractYoutubeVideoId(trackUrl);
+  if (!videoId) throw new Error('Invalid YouTube URL for SABR: ' + trackUrl);
+
+  await ensureYoutubePlayer(innertube, videoId);
+
+  let accountInfo = null;
+  try {
+    accountInfo = await innertube.account.getInfo();
+  } catch {
+    /* logged-out / cookieless is OK */
+  }
+
+  const dataSyncId =
+    accountInfo?.contents?.contents?.[0]?.endpoint?.payload?.supportedTokens?.[2]?.datasyncIdToken
+      ?.datasyncIdToken ?? innertube.session.context.client.visitorData;
+
+  const minter = await getWebPoMinter(innertube);
+  const contentPoToken = await minter.mint(videoId);
+  const poToken = await minter.mint(dataSyncId);
+
+  // Prefer getBasicInfo SABR metadata (same path discord-player-youtubei caches in getVideo).
+  const metadata = await innertube.getBasicInfo(videoId);
+  const rawSabrUrl = metadata.streaming_data?.server_abr_streaming_url;
+  const uStreamConfig =
+    metadata.player_config?.media_common_config?.media_ustreamer_request_config
+      ?.video_playback_ustreamer_config;
+  const sabrFromInfo = metadata.streaming_data?.adaptive_formats?.map(buildSabrFormat) || [];
+
+  if (rawSabrUrl && uStreamConfig && sabrFromInfo.length) {
+    const serverAbrStreamingUrl = await decipherStreamingUrl(innertube, rawSabrUrl);
+    if (serverAbrStreamingUrl) {
+      return startSabrFromConfig(innertube, videoId, botName, {
+        serverAbrStreamingUrl,
+        videoPlaybackUstreamerConfig: uStreamConfig,
+        sabrFormats: sabrFromInfo,
+        poToken,
+      });
+    }
+  }
+
+  const playerResponse = await new YTNodes.NavigationEndpoint({
+    watchEndpoint: { videoId },
+  }).call(innertube.actions, {
+    playbackContext: {
+      contentPlaybackContext: {
+        vis: 0,
+        splay: false,
+        lactMilliseconds: '-1',
+        signatureTimestamp: innertube.session.player?.signature_timestamp,
+      },
+    },
+    contentCheckOk: true,
+    racyCheckOk: true,
+    serviceIntegrityDimensions: { poToken: contentPoToken },
+    parse: true,
+  });
+
+  const serverAbrStreamingUrl = await decipherStreamingUrl(
+    innertube,
+    playerResponse.streaming_data?.server_abr_streaming_url,
+  );
+  const videoPlaybackUstreamerConfig =
+    playerResponse.player_config?.media_common_config?.media_ustreamer_request_config
+      ?.video_playback_ustreamer_config;
+
+  if (!videoPlaybackUstreamerConfig) throw new Error('SABR ustreamerConfig not found');
+  if (!serverAbrStreamingUrl) throw new Error('SABR serverAbrStreamingUrl not found');
+
+  const sabrFormats =
+    playerResponse.streaming_data?.adaptive_formats?.map(buildSabrFormat) || [];
+
+  return startSabrFromConfig(innertube, videoId, botName, {
+    serverAbrStreamingUrl,
+    videoPlaybackUstreamerConfig,
+    sabrFormats,
+    poToken,
+  });
+}
+
+module.exports = {
+  createYoutubeSabrStream,
+  resetBotGuardState,
+  getWebPoMinter,
+  ensureYoutubePlayer,
+};
