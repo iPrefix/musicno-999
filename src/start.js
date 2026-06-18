@@ -1,4 +1,5 @@
 require('dotenv').config();
+const { runAudioBootCheck } = require('./shared/audioBootCheck');
 const createMusicBot = require('./createMusicBot');
 const createControlBot = require('./createControlBot');
 const createRadioBot = require('./createRadioBot');
@@ -21,6 +22,8 @@ const onlyBots = (process.env.ONLY_BOTS || '')
   .filter(Boolean);
 
 (async () => {
+  runAudioBootCheck();
+
   // Start SH CONTROL (skipped in SOLO mode)
   if (!SOLO && process.env.BOT_TOKEN_CONTROL) {
     await createControlBot(process.env.BOT_TOKEN_CONTROL);

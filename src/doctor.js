@@ -13,7 +13,9 @@
  */
 require('dotenv').config();
 const { spawnSync } = require('node:child_process');
+const { generateDependencyReport } = require('@discordjs/voice');
 const { resolveFfmpegPath } = require('./shared/ffmpegPath');
+const { isNativeYoutubeStream } = require('./shared/audioNodeOptions');
 
 function line(ok, label, detail) {
   console.log(`${ok ? '✅' : '❌'} ${label}${detail ? ' — ' + detail : ''}`);
@@ -36,33 +38,28 @@ function line(ok, label, detail) {
     line(false, 'FFmpeg', `spawn failed for "${ff}": ${e.message}`);
   }
 
-  // 2) Opus encoder — at least one must load.
-  let opusOk = false;
-  for (const p of ['@discordjs/opus', 'mediaplex', 'opusscript']) {
-    try {
-      require(p);
-      line(true, `Opus: ${p}`, 'loaded');
-      opusOk = true;
-    } catch (e) {
-      line(false, `Opus: ${p}`, (e.message || '').split('\n')[0]);
-    }
-  }
-  if (!opusOk) line(false, 'Opus', 'NO encoder loaded → voice cannot encode → silence');
+  // 2) Opus + encryption — use discord-voip's own dependency report.
+  const report = generateDependencyReport();
+  console.log(report);
+  const lineOk = (re) =>
+    report.split('\n').some((l) => re.test(l) && !/not found/i.test(l));
+  const opusOk = lineOk(/@discordjs\/opus:|opusscript:|mediaplex:/);
+  const encOk = lineOk(/sodium-native:|@noble\/ciphers:|libsodium-wrappers:/);
+  line(opusOk, 'Opus encoder', opusOk ? 'available' : 'NO encoder → voice cannot encode → silence');
+  line(
+    encOk,
+    'Voice encryption',
+    encOk ? 'available' : 'NO crypto lib → Discord voice cannot encrypt → silence',
+  );
+  line(
+    isNativeYoutubeStream(),
+    'USE_NATIVE_STREAM',
+    isNativeYoutubeStream()
+      ? 'enabled (PoToken/SABR — required on datacenter hosts)'
+      : 'not set (resilient FFmpeg — OK at home, usually broken on VPS hosts)',
+  );
 
-  // 3) Voice encryption — at least one must load.
-  let encOk = false;
-  for (const p of ['sodium-native', 'libsodium-wrappers', '@noble/ciphers', 'tweetnacl']) {
-    try {
-      require(p);
-      line(true, `Crypto: ${p}`, 'loaded');
-      encOk = true;
-    } catch (e) {
-      line(false, `Crypto: ${p}`, (e.message || '').split('\n')[0]);
-    }
-  }
-  if (!encOk) line(false, 'Encryption', 'NO crypto lib → Discord voice cannot encrypt → silence for ALL sources');
-
-  // 4) YouTube — can this IP get a playable URL?
+  // 3) YouTube — can this IP get a playable URL?
   try {
     const { Innertube } = require('youtubei.js');
     const { resolveDirectUrl, tryDownloadStream } = require('./shared/youtubeCreateStreamUrl');

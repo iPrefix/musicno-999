@@ -8,7 +8,7 @@ const ar = require('./shared/musicMessagesAr');
 const { patchYoutubeAutoplay } = require('./shared/patchYoutubeAutoplay');
 const { getYoutubeOpusStream } = require('./shared/youtubeOpusStream');
 const { registerWillAutoPlay } = require('./shared/autoplayPick');
-const { withMusicAudio, PLAY_VOLUME } = require('./shared/audioNodeOptions');
+const { withMusicAudio, isNativeYoutubeStream, PLAY_VOLUME } = require('./shared/audioNodeOptions');
 const { forceHighQualityOpus } = require('./shared/opusQuality');
 const { waitForVoiceReady } = require('./shared/voiceReady');
 
@@ -82,8 +82,7 @@ async function createMusicBot(token, botName) {
       //   unset (default)      → LOCAL / RESIDENTIAL mode. Wrap the streamer so
       //     OUR clean resilient-FFmpeg path is used (best audio), with the native
       //     PoToken streamer kept as a fallback if a direct URL can't be resolved.
-      const useNativeStream =
-        process.env.USE_NATIVE_STREAM === '1' || process.env.USE_NATIVE_STREAM === 'true';
+      const useNativeStream = isNativeYoutubeStream();
 
       const youtubeOptions = {};
       if (process.env.YOUTUBE_COOKIE && process.env.YOUTUBE_COOKIE.trim()) {

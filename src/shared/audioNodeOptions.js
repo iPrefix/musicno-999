@@ -18,9 +18,10 @@ const CLEAN_AUDIO_NODE_OPTIONS = {
   disableReverb: true,
 };
 
-// Music queue options. Audio itself is produced by our resilient FFmpeg (see
-// youtubeOpusStream) and encoded once to 128 kbps Opus, so we keep the extra PCM
-// DSP stages off to avoid coloring the signal. Property names must match
+// Music queue options. Every source goes through FFmpeg (separate process) then
+// one Opus encode — NOT passthrough. Keep volume + resampler ON so native SABR
+// streams and our WAV path both reach Discord at 48 kHz. Only disable the DSP
+// stages we never use (eq/compressor/reverb/filters). Property names must match
 // discord-player's GuildNodeCreateOptions exactly (disableFilterer, not
 // disableFilters).
 //
@@ -29,23 +30,19 @@ const CLEAN_AUDIO_NODE_OPTIONS = {
 // auto-resume on rejoin); we turn it off so leaving does not pause the song.
 const MUSIC_NODE_OPTIONS = {
   ...CLEAN_AUDIO_NODE_OPTIONS,
-  disableVolume: true,
   disableFilterer: true,
-  disableResampler: true,
   disableSeeker: true,
   pauseOnEmpty: false,
   connectionTimeout: 60_000,
 };
 
-// Streaming mode. Native SABR (Opus) is now the DEFAULT everywhere, because:
-//   1. It's the only path YouTube serves to datacenter hosts, and
-//   2. it yields a demuxable Opus stream, which is required for passthrough.
-// Set USE_LEGACY_STREAM=1 to fall back to the old custom FFmpeg resolver (forces
-// a transcode, lower quality) only if native streaming ever misbehaves.
-const USE_NATIVE_STREAM = process.env.USE_LEGACY_STREAM !== '1';
+// Datacenter / VPS hosts (Cybrancee, Bot-Hosting.net, etc.): set USE_NATIVE_STREAM=1
+// so YouTube uses PoToken/SABR — the only path that works on blocked hosting IPs.
+// Leave unset on a home/residential connection to use our resilient FFmpeg path.
+function isNativeYoutubeStream() {
+  return process.env.USE_NATIVE_STREAM === '1' || process.env.USE_NATIVE_STREAM === 'true';
+}
 
-// With passthrough the volume stage is disabled, so this is only used by the
-// legacy/transcode path as a safety value.
 const PLAY_VOLUME = 100;
 
 // Merge the clean-audio flags into a set of node options without clobbering
@@ -54,8 +51,8 @@ function withCleanAudio(nodeOptions = {}) {
   return { ...CLEAN_AUDIO_NODE_OPTIONS, ...nodeOptions };
 }
 
-// Music-bot variant: clean DSP + full passthrough (volume/filters/resampler
-// off). Use for every music queue so the source Opus is forwarded untouched.
+// Music-bot variant: clean DSP (eq/compressor/reverb/filters off), volume +
+// resampler left on for the FFmpeg encode path.
 function withMusicAudio(nodeOptions = {}) {
   return { ...MUSIC_NODE_OPTIONS, ...nodeOptions };
 }
@@ -65,6 +62,6 @@ module.exports = {
   MUSIC_NODE_OPTIONS,
   withCleanAudio,
   withMusicAudio,
-  USE_NATIVE_STREAM,
+  isNativeYoutubeStream,
   PLAY_VOLUME,
 };
