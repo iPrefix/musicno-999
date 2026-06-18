@@ -34,6 +34,9 @@ const MUSIC_NODE_OPTIONS = {
   disableSeeker: true,
   pauseOnEmpty: false,
   connectionTimeout: 60_000,
+  // When YouTube createStream fails, discord-player searches "title author" via
+  // other extractors and can fire playerStart with a silent/wrong stream.
+  disableFallbackStream: true,
 };
 
 // Datacenter / VPS hosts (Cybrancee, Bot-Hosting.net, etc.): set USE_NATIVE_STREAM=1

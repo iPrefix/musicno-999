@@ -6,6 +6,7 @@ const { Readable } = require('node:stream');
 const { Constants, Utils } = require('youtubei.js');
 const { getWebPoMinter } = require('./youtubeSabrStream');
 const { extractYoutubeVideoId } = require('./youtubeCreateStreamUrl');
+const { loadYoutubeCookie } = require('./youtubeCookie');
 
 const TEN_MB = 1048576 * 10;
 
@@ -16,6 +17,14 @@ const RELIABLE_CLIENTS = [
   { client: 'ANDROID', requirePoToken: true, requireDecipher: false },
   { client: 'IOS', requirePoToken: false, requireDecipher: false },
 ];
+
+function adaptiveClients() {
+  if (!loadYoutubeCookie()) return RELIABLE_CLIENTS;
+  return [
+    { client: 'WEB', requirePoToken: false, requireDecipher: true },
+    ...RELIABLE_CLIENTS.filter((c) => c.client !== 'WEB'),
+  ];
+}
 
 /** @param {import('youtubei.js').Innertube} innertube @param {string} url @param {string} cpn @param {number} size */
 class AdaptiveStream extends Readable {
@@ -70,7 +79,7 @@ async function tryAdaptivePoStream(innertube, trackUrl, botName) {
   let poToken;
   let firstRun = true;
 
-  for (const cfg of RELIABLE_CLIENTS) {
+  for (const cfg of adaptiveClients()) {
     if (!firstRun) await sleep(400);
     else firstRun = false;
 

@@ -9,6 +9,7 @@ const { patchYoutubeAutoplay } = require('./shared/patchYoutubeAutoplay');
 const { resolveYoutubeStream } = require('./shared/youtubeResolveStream');
 const { registerWillAutoPlay } = require('./shared/autoplayPick');
 const { withMusicAudio, isNativeYoutubeStream, PLAY_VOLUME } = require('./shared/audioNodeOptions');
+const { loadYoutubeCookie } = require('./shared/youtubeCookie');
 const { forceHighQualityOpus } = require('./shared/opusQuality');
 const { waitForVoiceReady } = require('./shared/voiceReady');
 
@@ -86,9 +87,10 @@ async function createMusicBot(token, botName) {
             botName,
           }),
       };
-      if (process.env.YOUTUBE_COOKIE && process.env.YOUTUBE_COOKIE.trim()) {
-        youtubeOptions.cookie = process.env.YOUTUBE_COOKIE.trim();
-        console.log(`[${botName}] YouTube cookie loaded (auth mode)`);
+      const cookie = loadYoutubeCookie();
+      if (cookie) {
+        youtubeOptions.cookie = cookie;
+        console.log(`[${botName}] YouTube cookie loaded (auth mode, ${cookie.length} chars)`);
       }
       await player.extractors.register(YoutubeExtractor, youtubeOptions);
 
@@ -174,12 +176,13 @@ async function createMusicBot(token, botName) {
       });
 
       player.events.on('playerError', (queue, error, track) => {
-        console.error(
-          `[${botName}] Player Error:`,
-          error?.message || error,
-          track?.url || '',
-        );
-        queue.metadata?.channel?.send(ar.playerError(error?.message || String(error)));
+        const msg = error?.message || String(error);
+        console.error(`[${botName}] Player Error:`, msg, track?.url || '');
+        const userMsg =
+          /login required|LOGIN_REQUIRED|cookie/i.test(msg)
+            ? 'YouTube rejected this host (login required). Export a fresh YOUTUBE_COOKIE in .env — wrap the value in double quotes — then restart.'
+            : ar.playerError(msg);
+        queue.metadata?.channel?.send(userMsg);
       });
 
       player.events.on('error', (queue, error) => {

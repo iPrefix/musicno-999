@@ -8,6 +8,7 @@ const {
   extractYoutubeVideoId,
   tryDownloadStream,
   getYoutubeBufferedStream,
+  tryYtdlpStream,
 } = require('./youtubeCreateStreamUrl');
 const { createYoutubeSabrStream, ensureYoutubePlayer, getWebPoMinter } = require('./youtubeSabrStream');
 const { tryAdaptivePoStream } = require('./youtubeAdaptiveStream');
@@ -53,6 +54,7 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
           'innertube.download',
           () => tryDownloadStream(innertube, videoId, { poToken, botName }),
         ],
+        ['yt-dlp + cookie', () => tryYtdlpStream(videoId, botName)],
         ['resilient FFmpeg', () => getYoutubeBufferedStream(innertube, videoId, track.title)],
       ]
     : [
@@ -63,6 +65,7 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
           'innertube.download',
           () => tryDownloadStream(innertube, videoId, { poToken, botName }),
         ],
+        ['yt-dlp + cookie', () => tryYtdlpStream(videoId, botName)],
       ];
 
   const errors = [];
@@ -75,9 +78,9 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
         console.warn(`[${botName}] YouTube ${msg}`);
         continue;
       }
-      await waitForStreamData(stream, 12_000, label);
+      const readyStream = await waitForStreamData(stream, 12_000, label);
       console.log(`[${botName}] YouTube stream via ${label}: ${track.url}`);
-      return stream;
+      return readyStream;
     } catch (err) {
       const msg = err?.message || String(err);
       errors.push(`${label}: ${msg}`);
@@ -85,8 +88,12 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
     }
   }
 
+  const loginRequired = errors.some((e) => /login required/i.test(e));
+  const hint = loginRequired
+    ? ' YouTube returned login-required — export a fresh YOUTUBE_COOKIE (wrap in double quotes in .env) and restart.'
+    : '';
   throw new Error(
-    `All YouTube stream paths failed for ${track.url} — ${errors.join(' | ')}`,
+    `All YouTube stream paths failed for ${track.url} — ${errors.join(' | ')}.${hint}`,
   );
 }
 

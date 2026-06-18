@@ -6,6 +6,7 @@ const { spawnSync } = require('node:child_process');
 const { generateDependencyReport } = require('@discordjs/voice');
 const { resolveFfmpegPath } = require('./ffmpegPath');
 const { isNativeYoutubeStream } = require('./audioNodeOptions');
+const { loadYoutubeCookie, getYoutubeCookieSource, cookieFileExists } = require('./youtubeCookie');
 
 function runAudioBootCheck() {
   console.log('\n===== Audio boot check =====');
@@ -19,8 +20,12 @@ function runAudioBootCheck() {
         'are usually blocked on hosting IPs — set USE_NATIVE_STREAM=1 in your host env vars.',
     );
   }
-  if (!process.env.YOUTUBE_COOKIE?.trim()) {
+  if (!loadYoutubeCookie() && !cookieFileExists()) {
     console.warn('[audio] ⚠️ YOUTUBE_COOKIE not set — YouTube may reject streams from this IP.');
+  } else if (loadYoutubeCookie()) {
+    console.log(`[audio] YouTube cookie present (${getYoutubeCookieSource()})`);
+  } else {
+    console.log('[audio] YouTube cookies.txt present (yt-dlp only — set YOUTUBE_COOKIE for InnerTube)');
   }
 
   const ff = resolveFfmpegPath();

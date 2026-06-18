@@ -327,8 +327,24 @@ async function createYoutubeSabrStream(innertube, trackUrl, botName) {
   const contentPoToken = await minter.mint(videoId);
   const poToken = await minter.mint(dataSyncId);
 
-  // Prefer getBasicInfo SABR metadata (same path discord-player-youtubei caches in getVideo).
-  const metadata = await innertube.getBasicInfo(videoId);
+  // Try several InnerTube clients — WEB often works with a browser cookie when
+  // the default session client returns empty streaming_data on datacenter IPs.
+  const infoClients = ['WEB', 'ANDROID_VR', 'MWEB', 'ANDROID'];
+  let metadata = null;
+  for (const client of infoClients) {
+    const info = await innertube.getBasicInfo(videoId, { client }).catch(() => null);
+    const uCfg =
+      info?.player_config?.media_common_config?.media_ustreamer_request_config
+        ?.video_playback_ustreamer_config;
+    if (info?.streaming_data?.server_abr_streaming_url && uCfg && info.streaming_data.adaptive_formats?.length) {
+      metadata = info;
+      break;
+    }
+    if (!metadata && info?.streaming_data) metadata = info;
+  }
+  if (!metadata) {
+    metadata = await innertube.getBasicInfo(videoId);
+  }
   const rawSabrUrl = metadata.streaming_data?.server_abr_streaming_url;
   const uStreamConfig =
     metadata.player_config?.media_common_config?.media_ustreamer_request_config

@@ -18,6 +18,7 @@
 const { spawn } = require('node:child_process');
 const { Readable, Transform } = require('node:stream');
 const { resolveFfmpegPath } = require('./ffmpegPath');
+const { loadYoutubeCookie, resolveCookieFilePath, cookieFileExists } = require('./youtubeCookie');
 const ffmpegPath = resolveFfmpegPath();
 
 // 48kHz · stereo · s16 → bytes/sec, used to size the pre-buffer in seconds.
@@ -190,8 +191,12 @@ const INNERTUBE_CLIENTS = [
 ];
 
 // Clients that have proven reliable for the .download() fallback (audio-only,
-// no cipher headaches). We iterate through them if the first one fails.
-const DOWNLOAD_CLIENTS = ['ANDROID_VR', 'MWEB', 'WEB_EMBEDDED', 'ANDROID', 'IOS', 'WEB'];
+// no cipher headaches). WEB first when a browser cookie is present.
+function downloadClients() {
+  const base = ['ANDROID_VR', 'MWEB', 'WEB_EMBEDDED', 'ANDROID', 'IOS', 'WEB'];
+  if (loadYoutubeCookie()) return ['WEB', ...base.filter((c) => c !== 'WEB')];
+  return base;
+}
 
 function hasDirectUrl(f) {
   return f && typeof f.url === 'string' && f.url.length > 10;
@@ -256,7 +261,7 @@ async function resolveUrlForClient(innertube, videoId, client) {
  */
 async function tryDownloadStream(innertube, videoId, opts = {}) {
   const { poToken, botName } = opts;
-  for (const client of DOWNLOAD_CLIENTS) {
+  for (const client of downloadClients()) {
     try {
       const stream = await innertube.download(videoId, {
         type: 'audio',
@@ -316,6 +321,59 @@ async function getYoutubeBufferedStream(innertube, videoId, titleForError) {
   throw new Error('No direct audio URL found for: ' + (titleForError || videoId));
 }
 
+/**
+ * Last-resort stream via bundled yt-dlp (youtube-dl-exec). Uses Netscape
+ * cookies.txt
+ * (YOUTUBE_COOKIE_FILE) or a Cookie header (YOUTUBE_COOKIE).
+ */
+async function tryYtdlpStream(videoId, botName) {
+  if (!loadYoutubeCookie() && !cookieFileExists()) return null;
+
+  let youtubedl;
+  try {
+    youtubedl = require('youtube-dl-exec');
+  } catch {
+    return null;
+  }
+
+  const cookieFile = resolveCookieFilePath();
+  const cookieHeader = process.env.YOUTUBE_COOKIE?.trim();
+  /** @type {Record<string, unknown>} */
+  const opts = {
+    format: 'bestaudio',
+    output: '-',
+    noWarnings: true,
+    noProgress: true,
+    quiet: true,
+  };
+
+  if (cookieFile) {
+    opts.cookies = cookieFile;
+  } else if (cookieHeader) {
+    opts.addHeader = [`Cookie:${cookieHeader}`];
+  } else {
+    return null;
+  }
+
+  try {
+    const dl = youtubedl.exec(`https://youtu.be/${videoId}`, opts);
+    const stream = dl.stdout;
+    if (!stream) return null;
+    const kill = () => {
+      if (!dl.killed) dl.kill();
+    };
+    stream.on('close', kill);
+    stream.on('error', kill);
+    stream.on('end', kill);
+    return stream;
+  } catch (err) {
+    if (botName) {
+      console.warn(`[${botName}] yt-dlp fallback failed:`, err?.message || err);
+    }
+    return null;
+  }
+}
+
 function extractYoutubeVideoId(trackUrl) {
   const s = String(trackUrl || '');
   try {
@@ -339,5 +397,6 @@ module.exports = {
   getYoutubeBufferedStream,
   resolveDirectUrl,
   tryDownloadStream,
+  tryYtdlpStream,
   extractYoutubeVideoId,
 };
