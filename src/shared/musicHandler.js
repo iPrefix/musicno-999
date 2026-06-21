@@ -1,4 +1,4 @@
-const { PermissionFlagsBits } = require('discord.js');
+const { PermissionFlagsBits, ChannelType } = require('discord.js');
 const helpText = require('./helpText');
 const { normalizeLoopMode, applyRepeatModeFromKey } = require('./loopModes');
 const { hasSkipDestination } = require('./skipGuard');
@@ -46,6 +46,39 @@ async function replyText(message, text) {
 let fleetRegistry = null;
 function setFleetRegistry(r) { fleetRegistry = r; }
 
+const PLAY_COMMANDS = new Set(['p', 'play', 'ش', 'شغل']);
+const CONTROL_COMMANDS = new Set([
+  's', 'skip', 'س', 'stop', 'وقف', 'pause', 'توقف', 'r', 'resume', 'استمر',
+  'q', 'queue', 'قائمة', 'np', 'nowplaying', 'الان', 'v', 'volume', 'صوت',
+  'l', 'loop', 'كرر', 'off', 'track', 'autoplay', 'leave', 'dc',
+]);
+const SEEK_COMMANDS = new Set(['قدم', 'forward', 'fwd']);
+const HELP_COMMANDS = new Set(['+help', '+مساعدة', '+ow']);
+const LOOP_STANDALONE = new Set(['off', 'track', 'queue', 'autoplay']);
+
+function isBotCommand(command) {
+  return (
+    PLAY_COMMANDS.has(command) ||
+    CONTROL_COMMANDS.has(command) ||
+    SEEK_COMMANDS.has(command) ||
+    HELP_COMMANDS.has(command) ||
+    LOOP_STANDALONE.has(command)
+  );
+}
+
+/** Commands only work in the voice channel's own text chat (not #general etc.). */
+function isVoiceChannelTextChat(message, userVoiceChannel) {
+  if (!userVoiceChannel || !message.channel) return false;
+  if (message.channel.id !== userVoiceChannel.id) return false;
+  if (typeof message.channel.isVoiceBased === 'function') {
+    return message.channel.isVoiceBased();
+  }
+  return (
+    message.channel.type === ChannelType.GuildVoice ||
+    message.channel.type === ChannelType.GuildStageVoice
+  );
+}
+
 /**
  * One logical command line (fleet-aware). `contentLine` is the substring to parse, e.g. one line of a multi-line message.
  */
@@ -54,27 +87,29 @@ async function executeOneLine(message, client, player, contentLine) {
     const parts = normalizedLine.split(/\s+/).filter(Boolean);
     if (parts.length === 0) return;
 
-    const playTriggers = new Set(['p', 'play', 'ش', 'شغل']);
-    let command = parts[0].toLowerCase();
-    let args = parts.slice(1);
-
-    // Suffix play: "song name p" / "... شغل" (common in Arabic chat)
-    if (parts.length >= 2) {
-      const lastRaw = parts[parts.length - 1].replace(/[\u200B-\u200D\uFEFF]/g, '');
-      const last = lastRaw.replace(/[.!?,;:]+$/g, '').toLowerCase();
-      if (playTriggers.has(last)) {
-        command = last;
-        args = parts.slice(0, -1);
-      }
-    }
-
-    // Refresh author voice — message.member.voice is often stale without members.fetch
-    // (GuildMembers intent must be enabled on each music bot application).
+    // Refresh author voice — commands only work from that channel's text chat.
     let userVoice = message.member?.voice?.channel ?? null;
     if (message.guild) {
       const m = await message.guild.members.fetch(message.author.id).catch(() => null);
       if (m?.voice?.channel) userVoice = m.voice.channel;
     }
+    const inVoiceChat = isVoiceChannelTextChat(message, userVoice);
+
+    let command = parts[0].toLowerCase();
+    let args = parts.slice(1);
+
+    // Suffix play: "song name p" — only in the voice channel text chat.
+    if (inVoiceChat && parts.length >= 2) {
+      const lastRaw = parts[parts.length - 1].replace(/[\u200B-\u200D\uFEFF]/g, '');
+      const last = lastRaw.replace(/[.!?,;:]+$/g, '').toLowerCase();
+      if (PLAY_COMMANDS.has(last)) {
+        command = last;
+        args = parts.slice(0, -1);
+      }
+    }
+
+    if (!isBotCommand(command)) return;
+    if (!inVoiceChat) return;
 
     const myVoice = message.guild.members.me?.voice?.channel;
     const isMyChannel = Boolean(myVoice && userVoice && myVoice.id === userVoice.id);
@@ -100,14 +135,13 @@ async function executeOneLine(message, client, player, contentLine) {
       if (!shouldHandlePlay) return;
     }
 
-    // ── seek / forward (not supported; English — no voice gate) ─────────
-    if (['قدم', 'forward', 'fwd'].includes(command)) {
+    // ── seek / forward (not supported) ───────────────────────────────────
+    if (SEEK_COMMANDS.has(command)) {
       return replyText(message, ar.seekUnsupported());
     }
 
     // Commands that require this bot to already be in the user's channel
-    const controlCommands = ['s','skip','س','stop','وقف','pause','توقف','r','resume','استمر','q','queue','قائمة','np','nowplaying','الان','v','volume','صوت','l','loop','كرر','off','track','queue','autoplay','leave','dc'];
-    if (controlCommands.includes(command) && !isMyChannel) return;
+    if (CONTROL_COMMANDS.has(command) && !isMyChannel) return;
 
     // +help and +ow: only one bot should respond — the one in the user's channel, or bot #1 if none
     if (['+help','+مساعدة','+ow'].includes(command)) {
@@ -161,9 +195,6 @@ async function executeOneLine(message, client, player, contentLine) {
       const rawQuery = args.join(' ');
       const query = rawQuery.split(/\r?\n/)[0].trim();
       if (!query) return replyText(message, ar.playNeedQuery());
-      if (!userVoice) {
-        return replyText(message, ar.needVoice());
-      }
 
       const playPayload = {
         requestedBy: message.author,
@@ -263,7 +294,6 @@ async function executeOneLine(message, client, player, contentLine) {
     if (['s', 'skip', 'س'].includes(command)) {
       const queue = player.queues.get(message.guild.id);
       if (!queue || !queue.isPlaying()) return message.channel.send(ar.nothingPlaying());
-      if (!userVoice) return message.channel.send(ar.needVoice());
       if (!hasSkipDestination(queue)) {
         return message.channel.send(ar.skipNothingQueued());
       }
@@ -276,7 +306,6 @@ async function executeOneLine(message, client, player, contentLine) {
     if (['stop', 'وقف'].includes(command)) {
       const queue = player.queues.get(message.guild.id);
       if (!queue || !queue.isPlaying()) return message.channel.send(ar.nothingPlaying());
-      if (!userVoice) return message.channel.send(ar.needVoice());
       queue.node.stop();
       queue.clear();
       return message.channel.send(ar.stopped());
@@ -286,7 +315,6 @@ async function executeOneLine(message, client, player, contentLine) {
     if (['pause', 'توقف'].includes(command)) {
       const queue = player.queues.get(message.guild.id);
       if (!queue || !queue.isPlaying()) return message.channel.send(ar.nothingPlaying());
-      if (!userVoice) return message.channel.send(ar.needVoice());
       if (queue.node.isPaused()) return message.channel.send(ar.alreadyPaused());
       queue.node.pause();
       return message.channel.send(ar.paused(message.author));
@@ -296,7 +324,6 @@ async function executeOneLine(message, client, player, contentLine) {
     if (['r', 'resume', 'استمر'].includes(command)) {
       const queue = player.queues.get(message.guild.id);
       if (!queue) return message.channel.send(ar.nothingInQueue());
-      if (!userVoice) return message.channel.send(ar.needVoice());
       if (!queue.node.isPaused()) return message.channel.send(ar.alreadyPlaying());
       queue.node.resume();
       return message.channel.send(ar.resumed(message.author));
@@ -306,7 +333,6 @@ async function executeOneLine(message, client, player, contentLine) {
     if (['q', 'queue', 'قائمة'].includes(command)) {
       const queue = player.queues.get(message.guild.id);
       if (!queue || !queue.isPlaying()) return message.channel.send(ar.nothingPlaying());
-      if (!userVoice) return message.channel.send(ar.needVoice());
       const tracks = queue.tracks.toArray();
       const current = queue.currentTrack;
       const list = tracks.slice(0, 10).map((t, i) => `${i + 1}. ${t.title} - ${t.duration}`).join('\n');
@@ -317,7 +343,6 @@ async function executeOneLine(message, client, player, contentLine) {
     if (['np', 'nowplaying', 'الان'].includes(command)) {
       const queue = player.queues.get(message.guild.id);
       if (!queue || !queue.isPlaying()) return message.channel.send(ar.nothingPlaying());
-      if (!userVoice) return message.channel.send(ar.needVoice());
       const track = queue.currentTrack;
       return message.channel.send(ar.npLine(track.title, track.duration));
     }
@@ -326,7 +351,6 @@ async function executeOneLine(message, client, player, contentLine) {
     if (['v', 'volume', 'صوت'].includes(command)) {
       const queue = player.queues.get(message.guild.id);
       if (!queue || !queue.isPlaying()) return message.channel.send(ar.nothingPlaying());
-      if (!userVoice) return message.channel.send(ar.needVoice());
       const current = queue.node.volume;
       if (!args[0]) return message.channel.send(ar.volumeCurrent(current));
       const vol = parseInt(args[0]);
@@ -336,10 +360,9 @@ async function executeOneLine(message, client, player, contentLine) {
     }
 
     // ── loop mode as its own command (autoplay, off, track, queue) ───────
-    if (['off', 'track', 'queue', 'autoplay'].includes(command)) {
+    if (LOOP_STANDALONE.has(command)) {
       const queue = player.queues.get(message.guild.id);
       if (!queue || !queue.isPlaying()) return message.channel.send(ar.nothingPlaying());
-      if (!userVoice) return message.channel.send(ar.needVoice());
       applyRepeatModeFromKey(queue, command);
       return message.channel.send(ar.standaloneRepeatReply(command, message.author));
     }
@@ -348,7 +371,6 @@ async function executeOneLine(message, client, player, contentLine) {
     if (['l', 'loop', 'كرر'].includes(command)) {
       const queue = player.queues.get(message.guild.id);
       if (!queue || !queue.isPlaying()) return message.channel.send(ar.nothingPlaying());
-      if (!userVoice) return message.channel.send(ar.needVoice());
       const rawMode = args.join(' ').trim();
       const modeKey = normalizeLoopMode(rawMode);
       if (!modeKey) {
