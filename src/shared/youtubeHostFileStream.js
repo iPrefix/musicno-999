@@ -1,14 +1,13 @@
 /**
- * Host-safe YouTube playback: download FULL audio to a temp file, then play from disk.
+ * Host-safe YouTube playback: stitch FULL audio to a temp file, then play from disk.
  *
- * Cybrancee evidence (2026-08-25):
- *   - Probe Range bytes=0-2047 → OK
- *   - Full GET / large Range (2MB) → HTTP 403
- *   - Live SABR plays ~10–20s then dies (~952KB, "No media parts")
+ * Cybrancee evidence:
+ *   - Range downloads work until ~917KB, then HTTP 403 on that URL
+ *   - SABR also dies at ~952KB ("No media parts") — same IP/URL budget
+ *   - Starting a fresh media URL allows another ~900KB from the top
  *
- * So we download the media URL in TINY Range slices (same size class as the
- * working probe), stitch to a temp file, then FFmpeg the local file.
- * Live SABR is a last resort only — it cannot finish a full track on this IP.
+ * Fix: on mid-download 403, mint a NEW Adaptive URL and continue Range from the
+ * current byte offset (do not restart from 0 / do not retry 4 full strategies).
  */
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -27,23 +26,18 @@ const {
 const youtubeHostDownloadMutex = new AsyncMutex();
 
 const MIN_FILE_BYTES = 64 * 1024;
-const DOWNLOAD_TIMEOUT_MS = 240_000;
-/** Chunk sizes to try — large first (faster), then down to the proven-working probe size. */
-const RANGE_SIZES = [
-  64 * 1024, // 64KB
-  16 * 1024, // 16KB
-  8 * 1024, // 8KB
-  2 * 1024, // 2KB — same as Adaptive probe that returns 206 on Cybrancee
-];
+const CHUNK = 64 * 1024; // 64KB — proven OK until the per-URL cap
+const DOWNLOAD_TIMEOUT_MS = 180_000;
+const MAX_URL_REFRESHES = 24; // 24 × ~900KB ≫ any normal song
 
 const ADAPTIVE_CLIENTS = [
-  { client: 'MWEB', requirePoToken: true, requireDecipher: true },
-  { client: 'WEB', requirePoToken: false, requireDecipher: true },
-  { client: 'ANDROID_VR', requirePoToken: true, requireDecipher: true },
-  { client: 'TVHTML5_SIMPLY', requirePoToken: false, requireDecipher: true },
-  { client: 'WEB_EMBEDDED', requirePoToken: true, requireDecipher: true },
-  { client: 'ANDROID', requirePoToken: true, requireDecipher: false },
-  { client: 'IOS', requirePoToken: false, requireDecipher: false },
+  'MWEB',
+  'WEB',
+  'ANDROID_VR',
+  'TVHTML5_SIMPLY',
+  'WEB_EMBEDDED',
+  'ANDROID',
+  'IOS',
 ];
 
 function streamHeaders(extra = {}, { withCookie = true } = {}) {
@@ -71,7 +65,7 @@ async function unlinkQuiet(filePath) {
   }
 }
 
-async function writeBodyToFile(fh, body) {
+async function writeBodyToHandle(fh, body) {
   let written = 0;
   for await (const chunk of Utils.streamToIterable(body)) {
     const buf = Buffer.from(chunk);
@@ -81,172 +75,34 @@ async function writeBodyToFile(fh, body) {
   return written;
 }
 
-async function fetchRange(innertube, url, start, end, { withCookie, useQueryRange, cpn }) {
-  let fetchUrl = url;
-  /** @type {Record<string, string>} */
-  let headers;
-  if (useQueryRange) {
-    // youtubei AdaptiveStream style: range in query string
-    const rangePart = `range=${start}-${end}`;
-    fetchUrl = cpn ? `${url}&cpn=${cpn}&${rangePart}` : `${url}&${rangePart}`;
-    headers = streamHeaders({}, { withCookie });
-  } else {
-    headers = streamHeaders({ Range: `bytes=${start}-${end}` }, { withCookie });
-  }
-  const res = await innertube.session.http.fetch_function(fetchUrl, {
-    headers,
-    method: 'GET',
-  });
-  return res;
+let cachedPoToken = null;
+let cachedPoTokenAt = 0;
+
+async function getPoToken(innertube) {
+  if (cachedPoToken && Date.now() - cachedPoTokenAt < 25 * 60 * 1000) return cachedPoToken;
+  const dataSyncId =
+    (await innertube.account.getInfo().catch(() => null))?.contents?.contents?.[0]?.endpoint
+      ?.payload?.supportedTokens?.[2]?.datasyncIdToken?.datasyncIdToken ??
+    innertube.session.context.client.visitorData;
+  cachedPoToken = await (await getWebPoMinter(innertube)).mint(dataSyncId);
+  cachedPoTokenAt = Date.now();
+  return cachedPoToken;
 }
 
 /**
- * Find a Range slice size that the CDN accepts (probe proved ~2KB works; 2MB 403s).
+ * Resolve a playable Adaptive audio URL (+ content length).
+ * @param {string} [preferClient]
  */
-async function findWorkingRangeSize(innertube, url, size, botName, opts) {
-  for (const chunk of RANGE_SIZES) {
-    const end = Math.min(chunk - 1, size - 1);
-    const res = await fetchRange(innertube, url, 0, end, opts);
-    if ((res.status === 200 || res.status === 206) && res.body) {
-      // Drain/cancel so we don't keep the socket.
-      try {
-        const reader = res.body.getReader?.();
-        if (reader) {
-          await reader.read();
-          await reader.cancel();
-        } else {
-          res.body.cancel?.();
-        }
-      } catch {
-        /* ignore */
-      }
-      console.log(
-        `[${botName}] host-file Range OK at ${chunk}B ` +
-          `(cookie=${opts.withCookie}, queryRange=${opts.useQueryRange})`,
-      );
-      return chunk;
-    }
+async function resolveAdaptiveMedia(innertube, videoId, botName, preferClient) {
+  const poToken = await getPoToken(innertube).catch(() => null);
+  const clients = preferClient
+    ? [preferClient, ...ADAPTIVE_CLIENTS.filter((c) => c !== preferClient)]
+    : ADAPTIVE_CLIENTS;
+
+  for (const client of clients) {
     try {
-      res.body?.cancel?.();
-    } catch {
-      /* ignore */
-    }
-    console.warn(
-      `[${botName}] host-file Range ${chunk}B → HTTP ${res.status} ` +
-        `(cookie=${opts.withCookie}, queryRange=${opts.useQueryRange})`,
-    );
-  }
-  return null;
-}
-
-/**
- * Download entire audio via tiny HTTP ranges (bypasses large-GET 403 on datacenter IPs).
- */
-async function downloadUrlToFile(innertube, url, contentLength, destPath, botName, cpn) {
-  const size = Number(contentLength) || 0;
-  if (size < MIN_FILE_BYTES) {
-    throw new Error(`Adaptive content_length too small (${size})`);
-  }
-
-  const strategies = [
-    { withCookie: true, useQueryRange: false },
-    { withCookie: false, useQueryRange: false },
-    { withCookie: true, useQueryRange: true },
-    { withCookie: false, useQueryRange: true },
-  ];
-
-  let lastErr = null;
-  for (const strat of strategies) {
-    const chunkSize = await findWorkingRangeSize(innertube, url, size, botName, {
-      ...strat,
-      cpn,
-    });
-    if (!chunkSize) {
-      lastErr = new Error(
-        `no working Range size (cookie=${strat.withCookie}, query=${strat.useQueryRange})`,
-      );
-      continue;
-    }
-
-    await unlinkQuiet(destPath);
-    const fh = await fsp.open(destPath, 'w');
-    let total = 0;
-    let lastLog = 0;
-    const started = Date.now();
-    try {
-      let start = 0;
-      let consecutiveFail = 0;
-      while (start < size) {
-        if (Date.now() - started > DOWNLOAD_TIMEOUT_MS) {
-          throw new Error(`tiny-Range download timed out at ${total}/${size}`);
-        }
-        const end = Math.min(start + chunkSize - 1, size - 1);
-        const res = await fetchRange(innertube, url, start, end, { ...strat, cpn });
-        if (!(res.status === 200 || res.status === 206) || !res.body) {
-          consecutiveFail += 1;
-          try {
-            res.body?.cancel?.();
-          } catch {
-            /* ignore */
-          }
-          if (consecutiveFail >= 3) {
-            throw new Error(`Range HTTP ${res.status} at ${start}-${end} (x${consecutiveFail})`);
-          }
-          await sleep(400 * consecutiveFail);
-          continue;
-        }
-        const n = await writeBodyToFile(fh, res.body);
-        if (n <= 0) {
-          consecutiveFail += 1;
-          if (consecutiveFail >= 3) throw new Error(`empty Range body at ${start}-${end}`);
-          await sleep(300);
-          continue;
-        }
-        consecutiveFail = 0;
-        total += n;
-        start += n;
-        if (total - lastLog >= 256 * 1024 || start >= size) {
-          lastLog = total;
-          console.log(
-            `[${botName}] host-file tiny-Range ${total}/${size} (${Math.round((total / size) * 100)}%)`,
-          );
-        }
-        // Light pacing — bursty Range spam also triggers 403 on some CDNs.
-        if (chunkSize <= 8 * 1024) await sleep(15);
-      }
-      if (total < size * 0.95 && total < size - 4096) {
-        throw new Error(`tiny-Range incomplete ${total}/${size}`);
-      }
-      console.log(`[${botName}] host-file tiny-Range complete (${total} bytes)`);
-      return total;
-    } catch (err) {
-      lastErr = err;
-      console.warn(`[${botName}] host-file tiny-Range strategy failed: ${err?.message || err}`);
-    } finally {
-      await fh.close();
-    }
-  }
-
-  throw lastErr || new Error('Adaptive tiny-Range download failed');
-}
-
-async function resolveAdaptiveMedia(innertube, videoId, botName) {
-  let poToken;
-  let first = true;
-  for (const cfg of ADAPTIVE_CLIENTS) {
-    if (!first) await sleep(250);
-    first = false;
-    try {
-      if (cfg.requirePoToken && !poToken) {
-        const dataSyncId =
-          (await innertube.account.getInfo().catch(() => null))?.contents?.contents?.[0]?.endpoint
-            ?.payload?.supportedTokens?.[2]?.datasyncIdToken?.datasyncIdToken ??
-          innertube.session.context.client.visitorData;
-        poToken = await (await getWebPoMinter(innertube)).mint(dataSyncId);
-      }
-
       const info = await innertube.getBasicInfo(videoId, {
-        client: cfg.client,
+        client,
         ...(poToken ? { po_token: poToken } : {}),
       });
       const format = info.chooseFormat({
@@ -258,87 +114,168 @@ async function resolveAdaptiveMedia(innertube, videoId, botName) {
       if (!format) continue;
 
       let url = format.url;
-      if (cfg.requireDecipher || !url) {
+      if (!url) {
         try {
           url = await format.decipher(innertube.session.player);
         } catch {
           continue;
+        }
+      } else {
+        try {
+          url = await format.decipher(innertube.session.player);
+        } catch {
+          /* keep format.url */
         }
       }
       if (!url || !String(url).startsWith('http')) continue;
 
       const contentLength =
         Number(format.content_length) || Number(format.contentLength) || 0;
-      if (contentLength < MIN_FILE_BYTES) {
-        console.warn(
-          `[${botName}] host-file Adaptive ${cfg.client}: bad content_length ${contentLength}`,
-        );
-        continue;
-      }
+      if (contentLength < MIN_FILE_BYTES) continue;
 
-      // Tiny probe — must match what Cybrancee accepts.
+      // Tiny probe
       const probe = await innertube.session.http.fetch_function(url, {
         headers: streamHeaders({ Range: 'bytes=0-2047' }),
         method: 'GET',
       });
       if (!(probe.status === 200 || probe.status === 206) || !probe.body) {
-        console.warn(
-          `[${botName}] host-file Adaptive ${cfg.client}: probe HTTP ${probe.status}`,
-        );
         try {
           probe.body?.cancel?.();
         } catch {
           /* ignore */
         }
-        // Try again without Cookie on media CDN.
-        const probe2 = await innertube.session.http.fetch_function(url, {
-          headers: streamHeaders({ Range: 'bytes=0-2047' }, { withCookie: false }),
-          method: 'GET',
-        });
-        if (!(probe2.status === 200 || probe2.status === 206) || !probe2.body) {
-          console.warn(
-            `[${botName}] host-file Adaptive ${cfg.client}: probe(no-cookie) HTTP ${probe2.status}`,
-          );
-          try {
-            probe2.body?.cancel?.();
-          } catch {
-            /* ignore */
-          }
-          continue;
+        continue;
+      }
+      try {
+        const reader = probe.body.getReader?.();
+        if (reader) {
+          await reader.read();
+          await reader.cancel();
+        } else {
+          probe.body.cancel?.();
         }
-        try {
-          probe2.body.cancel?.();
-        } catch {
-          /* ignore */
-        }
-      } else {
-        try {
-          const reader = probe.body.getReader?.();
-          if (reader) {
-            await reader.read();
-            await reader.cancel();
-          } else {
-            probe.body.cancel?.();
-          }
-        } catch {
-          /* ignore */
-        }
+      } catch {
+        /* ignore */
       }
 
-      return {
-        client: cfg.client,
-        url,
-        contentLength,
-        cpn: info.cpn,
-      };
+      return { client, url, contentLength, cpn: info.cpn };
     } catch (err) {
-      console.warn(
-        `[${botName}] host-file Adaptive ${cfg.client} failed:`,
-        err?.message || err,
-      );
+      console.warn(`[${botName}] host-file Adaptive ${client}: ${err?.message || err}`);
     }
   }
   return null;
+}
+
+/** Fast URL refresh — same client when possible. */
+async function refreshMediaUrl(innertube, videoId, botName, preferClient) {
+  const media = await resolveAdaptiveMedia(innertube, videoId, botName, preferClient);
+  if (!media) throw new Error('could not refresh Adaptive media URL');
+  return media;
+}
+
+async function fetchByteRange(innertube, url, start, end, withCookie) {
+  return innertube.session.http.fetch_function(url, {
+    headers: streamHeaders({ Range: `bytes=${start}-${end}` }, { withCookie }),
+    method: 'GET',
+  });
+}
+
+/**
+ * Download full audio, refreshing the googlevideo URL whenever the ~900KB cap hits.
+ */
+async function downloadAdaptiveStitched(innertube, videoId, destPath, botName) {
+  let media = await resolveAdaptiveMedia(innertube, videoId, botName);
+  if (!media) throw new Error('Adaptive: no media URL');
+
+  console.log(
+    `[${botName}] host-file Adaptive ${media.client} stitch download (${media.contentLength} bytes)…`,
+  );
+
+  await unlinkQuiet(destPath);
+  const fh = await fsp.open(destPath, 'w');
+  const size = media.contentLength;
+  let offset = 0;
+  let lastLog = 0;
+  let urlRefreshes = 0;
+  let withCookie = true;
+  let stuckAt = -1;
+  let stuckCount = 0;
+  const started = Date.now();
+
+  try {
+    while (offset < size) {
+      if (Date.now() - started > DOWNLOAD_TIMEOUT_MS) {
+        throw new Error(`stitch timed out at ${offset}/${size}`);
+      }
+
+      const end = Math.min(offset + CHUNK - 1, size - 1);
+      let res;
+      try {
+        res = await fetchByteRange(innertube, media.url, offset, end, withCookie);
+      } catch (err) {
+        res = { status: 0, body: null, _err: err };
+      }
+
+      if (!(res.status === 200 || res.status === 206) || !res.body) {
+        try {
+          res.body?.cancel?.();
+        } catch {
+          /* ignore */
+        }
+
+        urlRefreshes += 1;
+        if (urlRefreshes > MAX_URL_REFRESHES) {
+          throw new Error(
+            `Range HTTP ${res.status || 'err'} at ${offset} after ${urlRefreshes} URL refreshes`,
+          );
+        }
+        if (offset === stuckAt) stuckCount += 1;
+        else {
+          stuckAt = offset;
+          stuckCount = 1;
+        }
+        const coolMs = stuckCount >= 3 ? 3000 : 150;
+        console.warn(
+          `[${botName}] host-file Range ${res.status || 'err'} at ${offset} — ` +
+            `refreshing URL (#${urlRefreshes}, wait ${coolMs}ms)`,
+        );
+        withCookie = !withCookie;
+        await sleep(coolMs);
+        if (stuckCount >= 3) stuckCount = 0;
+        media = await refreshMediaUrl(innertube, videoId, botName, media.client);
+        continue;
+      }
+
+      const n = await writeBodyToHandle(fh, res.body);
+      if (n <= 0) {
+        urlRefreshes += 1;
+        if (urlRefreshes > MAX_URL_REFRESHES) throw new Error(`empty Range at ${offset}`);
+        console.warn(`[${botName}] host-file empty Range at ${offset} — refreshing URL`);
+        media = await refreshMediaUrl(innertube, videoId, botName, media.client);
+        await sleep(150);
+        continue;
+      }
+
+      offset += n;
+      if (offset - lastLog >= 512 * 1024 || offset >= size) {
+        lastLog = offset;
+        console.log(
+          `[${botName}] host-file stitch ${offset}/${size} (${Math.round((offset / size) * 100)}%)` +
+            (urlRefreshes ? ` refreshes=${urlRefreshes}` : ''),
+        );
+      }
+    }
+  } finally {
+    await fh.close();
+  }
+
+  if (offset < size * 0.95 && offset < size - 4096) {
+    throw new Error(`stitch incomplete ${offset}/${size}`);
+  }
+  console.log(
+    `[${botName}] host-file Adaptive stitch complete (${offset} bytes, ${urlRefreshes} URL refreshes)`,
+  );
+  return offset;
 }
 
 async function bufferStreamToFile(readable, destPath, label, botName) {
@@ -346,7 +283,6 @@ async function bufferStreamToFile(readable, destPath, label, botName) {
   let written = 0;
   let lastProgress = Date.now();
   let settled = false;
-  let lastLog = 0;
 
   const cleanupTimers = () => {
     clearTimeout(absoluteTimer);
@@ -354,7 +290,6 @@ async function bufferStreamToFile(readable, destPath, label, botName) {
   };
 
   let rejectFn = () => {};
-
   const fail = (err) => {
     if (settled) return;
     settled = true;
@@ -373,26 +308,20 @@ async function bufferStreamToFile(readable, destPath, label, botName) {
   };
 
   const absoluteTimer = setTimeout(() => {
-    fail(new Error(`${label}: timed out after ${DOWNLOAD_TIMEOUT_MS / 1000}s (${written} bytes)`));
-  }, DOWNLOAD_TIMEOUT_MS);
-
+    fail(new Error(`${label}: timed out (${written} bytes)`));
+  }, 90_000);
   const idleTimer = setInterval(() => {
-    if (Date.now() - lastProgress > 15_000) {
-      fail(new Error(`${label}: no progress for 15s (${written} bytes)`));
+    if (Date.now() - lastProgress > 12_000) {
+      fail(new Error(`${label}: no progress (${written} bytes)`));
     }
   }, 2000);
 
   return new Promise((resolve, reject) => {
     rejectFn = reject;
-
     readable.on('data', (chunk) => {
       if (!chunk?.length) return;
       written += chunk.length;
       lastProgress = Date.now();
-      if (written - lastLog >= 256 * 1024) {
-        lastLog = written;
-        console.log(`[${botName}] host-file ${label} progress ${written} bytes`);
-      }
       if (!out.write(chunk)) {
         readable.pause();
         out.once('drain', () => readable.resume());
@@ -411,7 +340,7 @@ async function bufferStreamToFile(readable, destPath, label, botName) {
         settled = true;
         cleanupTimers();
         if (written < MIN_FILE_BYTES) {
-          reject(new Error(`${label}: ended with only ${written} bytes`));
+          reject(new Error(`${label}: only ${written} bytes`));
           return;
         }
         console.log(`[${botName}] host-file ${label} complete (${written} bytes)`);
@@ -432,53 +361,18 @@ async function downloadOneTrack(innertube, videoId, botName) {
   const destPath = tempAudioPath(videoId);
   const errors = [];
 
-  // Fresh Adaptive URL → tiny-Range stitch to disk.
   try {
-    const media = await resolveAdaptiveMedia(innertube, videoId, botName);
-    if (media) {
-      console.log(
-        `[${botName}] host-file downloading via Adaptive ${media.client} ` +
-          `(${media.contentLength} bytes, tiny-Range)…`,
-      );
-      const written = await downloadUrlToFile(
-        innertube,
-        media.url,
-        media.contentLength,
-        destPath,
-        botName,
-        media.cpn,
-      );
-      if (written >= MIN_FILE_BYTES) {
-        console.log(`[${botName}] host-file Adaptive download complete (${written} bytes)`);
-        return destPath;
-      }
-      const msg = `Adaptive: file too small (${written})`;
-      errors.push(msg);
-      console.warn(`[${botName}] host-file ${msg}`);
-      await unlinkQuiet(destPath);
-    } else {
-      errors.push('Adaptive: no media URL');
-      console.warn(`[${botName}] host-file Adaptive: no media URL`);
-    }
+    await downloadAdaptiveStitched(innertube, videoId, destPath, botName);
+    return destPath;
   } catch (err) {
-    const msg = `Adaptive: ${err?.message || err}`;
+    const msg = `Adaptive stitch: ${err?.message || err}`;
     errors.push(msg);
     console.warn(`[${botName}] host-file ${msg}`);
     await unlinkQuiet(destPath);
   }
 
-  // innertube.download → file (rarely works on this host, but try).
   try {
-    let poToken;
-    try {
-      const dataSyncId =
-        (await innertube.account.getInfo().catch(() => null))?.contents?.contents?.[0]?.endpoint
-          ?.payload?.supportedTokens?.[2]?.datasyncIdToken?.datasyncIdToken ??
-        innertube.session.context.client.visitorData;
-      poToken = await (await getWebPoMinter(innertube)).mint(dataSyncId);
-    } catch {
-      /* optional */
-    }
+    const poToken = await getPoToken(innertube).catch(() => null);
     const stream = await tryDownloadStream(innertube, videoId, { poToken, botName });
     if (stream) {
       console.log(`[${botName}] host-file downloading via innertube.download…`);
@@ -487,18 +381,13 @@ async function downloadOneTrack(innertube, videoId, botName) {
     }
     errors.push('innertube.download: empty');
   } catch (err) {
-    const msg = `innertube.download: ${err?.message || err}`;
-    errors.push(msg);
-    console.warn(`[${botName}] host-file ${msg}`);
+    errors.push(`innertube.download: ${err?.message || err}`);
     await unlinkQuiet(destPath);
   }
 
   throw new Error(`host-file download failed — ${errors.join(' | ')}`);
 }
 
-/**
- * @returns {Promise<import('node:stream').Readable>}
- */
 async function tryHostFilePlayStream(innertube, trackUrl, botName) {
   const videoId = extractYoutubeVideoId(trackUrl);
   if (!videoId) return null;

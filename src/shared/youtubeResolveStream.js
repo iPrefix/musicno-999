@@ -65,17 +65,12 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
   /** @type {Array<[string, () => Promise<import('node:stream').Readable|null>]>} */
   let steps;
   if (onHost) {
-    // Live Adaptive→FFmpeg 403s; live SABR dies at ~1MB (~10–20s). Only full
-    // tiny-Range download-to-disk can finish a track. SABR kept as last resort.
+    // Stitch full file via Adaptive URL refresh (~900KB cap per URL on this IP).
+    // Skip yt-dlp (host Python 3.9) and duplicate innertube.download. SABR last.
     steps = [
       [
         'host file download',
         () => tryHostFilePlayStream(innertube, track.url, botName),
-      ],
-      ['yt-dlp + cookie', () => tryYtdlpStream(videoId, botName)],
-      [
-        'innertube.download',
-        () => tryDownloadStream(innertube, videoId, { poToken, botName }),
       ],
       ['SABR (PoToken)', () => createYoutubeSabrStream(innertube, track.url, botName)],
     ];
