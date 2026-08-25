@@ -16,7 +16,6 @@ const { tryAdaptivePoStream } = require('./youtubeAdaptiveStream');
 const { tryHostFilePlayStream } = require('./youtubeHostFileStream');
 const { waitForStreamData } = require('./streamWatchdog');
 const { isNativeYoutubeStream } = require('./audioNodeOptions');
-const { loadYoutubeCookie } = require('./youtubeCookie');
 
 async function mintVisitorPoToken(innertube) {
   const accountInfo = await innertube.account.getInfo().catch(() => null);
@@ -66,21 +65,19 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
   /** @type {Array<[string, () => Promise<import('node:stream').Readable|null>]>} */
   let steps;
   if (onHost) {
-    // FORCE: download complete audio to temp file, then play from disk.
-    // Live Adaptive/SABR streaming is kept only as emergency fallback.
+    // Live Adaptive→FFmpeg 403s; live SABR dies at ~1MB (~10–20s). Only full
+    // tiny-Range download-to-disk can finish a track. SABR kept as last resort.
     steps = [
       [
         'host file download',
         () => tryHostFilePlayStream(innertube, track.url, botName),
       ],
-      ['Adaptive PoToken', () => tryAdaptivePoStream(innertube, track.url, botName)],
+      ['yt-dlp + cookie', () => tryYtdlpStream(videoId, botName)],
       [
         'innertube.download',
         () => tryDownloadStream(innertube, videoId, { poToken, botName }),
       ],
       ['SABR (PoToken)', () => createYoutubeSabrStream(innertube, track.url, botName)],
-      ['yt-dlp + cookie', () => tryYtdlpStream(videoId, botName)],
-      ['resilient FFmpeg', () => getYoutubeBufferedStream(innertube, videoId, track.title)],
     ];
   } else {
     steps = [
@@ -107,7 +104,7 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
       }
       const readyStream = await waitForStreamData(
         stream,
-        onHost && /^host file/i.test(label) ? 20_000 : 12_000,
+        onHost && /^host file/i.test(label) ? 30_000 : 12_000,
         label,
         watchdogOptsFor(label),
       );
