@@ -174,7 +174,7 @@ function streamUrlThroughFfmpeg(url) {
 
 // Order matters: cheaper / more permissive clients first. Added MWEB and
 // WEB_EMBEDDED for the videos that ANDROID_VR / WEB can't see directly.
-const INNERTUBE_CLIENTS = [
+const INNERTUBE_CLIENTS_BASE = [
   'ANDROID_VR',
   'ANDROID',
   'ANDROID_MUSIC',
@@ -185,6 +185,11 @@ const INNERTUBE_CLIENTS = [
   'TV_EMBEDDED',
   'IOS',
 ];
+
+function innertubeClients() {
+  if (!loadYoutubeCookie()) return INNERTUBE_CLIENTS_BASE;
+  return ['WEB', ...INNERTUBE_CLIENTS_BASE.filter((c) => c !== 'WEB')];
+}
 
 // Clients that have proven reliable for the .download() fallback (audio-only,
 // no cipher headaches). WEB first when a browser cookie is present.
@@ -283,7 +288,7 @@ async function tryDownloadStream(innertube, videoId, opts = {}) {
 }
 
 async function resolveDirectUrl(innertube, videoId) {
-  for (const client of INNERTUBE_CLIENTS) {
+  for (const client of innertubeClients()) {
     const url = await resolveUrlForClient(innertube, videoId, client).catch(() => null);
     if (url) return url;
   }
