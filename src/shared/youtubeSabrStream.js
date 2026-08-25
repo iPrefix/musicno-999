@@ -272,18 +272,35 @@ async function decipherStreamingUrl(innertube, rawUrl) {
 }
 
 async function startSabrFromConfig(innertube, videoId, botName, config) {
-  const { serverAbrStreamingUrl, videoPlaybackUstreamerConfig, sabrFormats, poToken } = config;
+  const {
+    serverAbrStreamingUrl,
+    videoPlaybackUstreamerConfig,
+    sabrFormats,
+    poToken,
+    rawOnly,
+    sessionMode,
+    resumeState,
+    durationMs,
+  } = config;
   const serverAbrStream = new SabrStream({
     fetch: innertube.session.http.fetch_function,
     formats: sabrFormats,
     serverAbrStreamingUrl,
     videoPlaybackUstreamerConfig,
     poToken,
+    durationMs: durationMs > 0 ? durationMs : undefined,
     clientInfo: {
       clientName: parseInt(Constants.CLIENT_NAME_IDS[innertube.session.context.client.clientName]),
       clientVersion: innertube.session.context.client.clientVersion,
     },
   });
+  if (durationMs > 0) {
+    try {
+      serverAbrStream.setDurationMs(durationMs);
+    } catch {
+      /* ignore */
+    }
+  }
 
   // googlevideo's SabrStream.start() does:
   //   this.setupStreamingProcess(...).then();
@@ -326,21 +343,45 @@ async function startSabrFromConfig(innertube, videoId, botName, config) {
     }
   });
 
-  const { audioStream } = await serverAbrStream.start(SABR_OPTIONS);
+  const startOpts = { ...SABR_OPTIONS };
+  if (resumeState && typeof resumeState === 'object') {
+    startOpts.state = resumeState;
+    console.log(
+      `[${botName}] SABR resuming at playerTimeMs=${resumeState.playerTimeMs || 0} for ${videoId}`,
+    );
+  }
+
+  const { audioStream } = await serverAbrStream.start(startOpts);
   console.log(`[${botName}] SABR stream started for ${videoId}`);
   const nodeStream = toNodeReadable(audioStream);
-  nodeStream.on('close', () => {
+  const getState = () => {
+    try {
+      return serverAbrStream.getState();
+    } catch {
+      return null;
+    }
+  };
+  const abort = () => {
     try {
       serverAbrStream.abort?.();
     } catch {
       /* ignore */
     }
-  });
-  if (config.rawOnly) {
-    // Caller will fully buffer to disk — do not live-pipe through FFmpeg.
+  };
+  nodeStream.on('close', abort);
+
+  if (sessionMode) {
+    return {
+      nodeStream,
+      getState,
+      abort,
+      durationMs: durationMs || 0,
+      videoId,
+    };
+  }
+  if (rawOnly) {
     return nodeStream;
   }
-  // Decode + 4s jitter buffer so brief SABR gaps don't become Opus buzz.
   return streamNodeThroughFfmpeg(nodeStream, { prebufferSeconds: 4 });
 }
 
@@ -365,10 +406,25 @@ async function createYoutubeSabrRawStream(innertube, trackUrl, botName) {
 }
 
 /**
+ * SABR session handle (raw webm + getState) for resilient multi-session playback.
+ * @returns {Promise<{ nodeStream: import('node:stream').Readable, getState: Function, abort: Function, durationMs: number, videoId: string }>}
+ */
+async function createYoutubeSabrSession(innertube, trackUrl, botName, opts = {}) {
+  return sabrStartMutex.runExclusive(() =>
+    createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, {
+      sessionMode: true,
+      resumeState: opts.resumeState || null,
+    }),
+  );
+}
+
+/**
  * @returns {Promise<import('node:stream').Readable>}
  */
 async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, opts = {}) {
   const rawOnly = Boolean(opts.rawOnly);
+  const sessionMode = Boolean(opts.sessionMode);
+  const resumeState = opts.resumeState || null;
   const videoId = extractYoutubeVideoId(trackUrl);
   if (!videoId) throw new Error('Invalid YouTube URL for SABR: ' + trackUrl);
 
@@ -407,11 +463,20 @@ async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, opt
   if (!metadata) {
     metadata = await innertube.getBasicInfo(videoId);
   }
+
+  const durationSec =
+    Number(metadata?.basic_info?.duration) ||
+    Number(metadata?.basic_info?.duration_seconds) ||
+    0;
+  const durationMs = durationSec > 0 ? Math.round(durationSec * 1000) : 0;
+
   const rawSabrUrl = metadata.streaming_data?.server_abr_streaming_url;
   const uStreamConfig =
     metadata.player_config?.media_common_config?.media_ustreamer_request_config
       ?.video_playback_ustreamer_config;
   const sabrFromInfo = metadata.streaming_data?.adaptive_formats?.map(buildSabrFormat) || [];
+
+  const cfgBase = { rawOnly, sessionMode, resumeState, durationMs, poToken };
 
   if (rawSabrUrl && uStreamConfig && sabrFromInfo.length) {
     const serverAbrStreamingUrl = await decipherStreamingUrl(innertube, rawSabrUrl);
@@ -420,8 +485,7 @@ async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, opt
         serverAbrStreamingUrl,
         videoPlaybackUstreamerConfig: uStreamConfig,
         sabrFormats: sabrFromInfo,
-        poToken,
-        rawOnly,
+        ...cfgBase,
       });
     }
   }
@@ -461,14 +525,14 @@ async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, opt
     serverAbrStreamingUrl,
     videoPlaybackUstreamerConfig,
     sabrFormats,
-    poToken,
-    rawOnly,
+    ...cfgBase,
   });
 }
 
 module.exports = {
   createYoutubeSabrStream,
   createYoutubeSabrRawStream,
+  createYoutubeSabrSession,
   resetBotGuardState,
   getWebPoMinter,
   ensureYoutubePlayer,

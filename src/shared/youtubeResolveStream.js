@@ -1,9 +1,9 @@
 /**
  * Resolve a playable YouTube audio stream with an explicit fallback chain.
  *
- * On datacenter hosts (USE_NATIVE_STREAM=1), prefer FULL download → play from disk.
- * Live SABR/Adaptive streaming dies mid-song on Cybrancee (No media parts / 403).
- * A complete temp file cannot be cut by YouTube after playback starts.
+ * On Cybrancee, googlevideo hard-caps each fetch at ~900KB (~20s). Adaptive
+ * URL refresh cannot continue past that byte offset. SABR dies at the same
+ * point but supports resume via saved state — use resilient multi-session SABR.
  */
 const {
   extractYoutubeVideoId,
@@ -12,8 +12,8 @@ const {
   tryYtdlpStream,
 } = require('./youtubeCreateStreamUrl');
 const { createYoutubeSabrStream, ensureYoutubePlayer, getWebPoMinter } = require('./youtubeSabrStream');
+const { createResilientSabrStream } = require('./youtubeSabrResilient');
 const { tryAdaptivePoStream } = require('./youtubeAdaptiveStream');
-const { tryHostFilePlayStream } = require('./youtubeHostFileStream');
 const { waitForStreamData } = require('./streamWatchdog');
 const { isNativeYoutubeStream } = require('./audioNodeOptions');
 
@@ -26,9 +26,8 @@ async function mintVisitorPoToken(innertube) {
 }
 
 function watchdogOptsFor(label) {
-  if (/^host file/i.test(label)) {
-    // Local file is already complete — only need FFmpeg to start emitting WAV.
-    return { minBytes: 8 * 1024, stableMs: 0 };
+  if (/resilient/i.test(label)) {
+    return { minBytes: 16 * 1024, stableMs: 400 };
   }
   if (/^SABR/i.test(label)) {
     return { minBytes: 64 * 1024, stableMs: 2500 };
@@ -65,12 +64,11 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
   /** @type {Array<[string, () => Promise<import('node:stream').Readable|null>]>} */
   let steps;
   if (onHost) {
-    // Stitch full file via Adaptive URL refresh (~900KB cap per URL on this IP).
-    // Skip yt-dlp (host Python 3.9) and duplicate innertube.download. SABR last.
+    // Resilient SABR first — only path that can finish a track past the ~900KB cap.
     steps = [
       [
-        'host file download',
-        () => tryHostFilePlayStream(innertube, track.url, botName),
+        'SABR resilient',
+        () => createResilientSabrStream(innertube, track.url, botName),
       ],
       ['SABR (PoToken)', () => createYoutubeSabrStream(innertube, track.url, botName)],
     ];
@@ -97,12 +95,7 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
         console.warn(`[${botName}] YouTube ${msg}`);
         continue;
       }
-      const readyStream = await waitForStreamData(
-        stream,
-        onHost && /^host file/i.test(label) ? 30_000 : 12_000,
-        label,
-        watchdogOptsFor(label),
-      );
+      const readyStream = await waitForStreamData(stream, 15_000, label, watchdogOptsFor(label));
       console.log(`[${botName}] YouTube stream via ${label}: ${track.url}`);
       return readyStream;
     } catch (err) {

@@ -296,6 +296,93 @@ function streamNodeThroughFfmpeg(inputStream, { prebufferSeconds = 4 } = {}) {
   return out;
 }
 
+/** Decode a container stream (WebM/SABR) to raw s16le PCM 48k stereo. */
+function streamNodeToPcmProcess(inputStream) {
+  const args = [
+    '-nostdin',
+    '-hide_banner',
+    '-loglevel', 'warning',
+    '-i', 'pipe:0',
+    '-vn',
+    '-f', 's16le',
+    '-ar', '48000',
+    '-ac', '2',
+    'pipe:1',
+  ];
+  const proc = spawn(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', () => {});
+  inputStream.pipe(proc.stdin);
+  inputStream.on('error', () => {
+    try {
+      proc.stdin.destroy();
+    } catch {
+      /* ignore */
+    }
+  });
+  const kill = () => {
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      /* ignore */
+    }
+  };
+  proc.stdout.on('close', kill);
+  proc.stdout.on('error', kill);
+  return proc;
+}
+
+/** Wrap raw s16le PCM as WAV for discord-player (one header for the whole chain). */
+function streamPcmThroughWavFfmpeg(pcmStream, { prebufferSeconds = 1 } = {}) {
+  const args = [
+    '-nostdin',
+    '-hide_banner',
+    '-loglevel', 'warning',
+    '-f', 's16le',
+    '-ar', '48000',
+    '-ac', '2',
+    '-i', 'pipe:0',
+    '-af', 'alimiter=limit=0.9:level=0',
+    '-f', 'wav',
+    'pipe:1',
+  ];
+  const proc = spawn(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  let firstErrLogged = false;
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (chunk) => {
+    for (const raw of String(chunk).split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || isBenignFfmpegLine(line)) continue;
+      if (!firstErrLogged) {
+        console.warn('[ytStream]', line);
+        firstErrLogged = true;
+      }
+    }
+  });
+  pcmStream.pipe(proc.stdin);
+  pcmStream.on('error', () => {
+    try {
+      proc.stdin.destroy();
+    } catch {
+      /* ignore */
+    }
+  });
+  const out = proc.stdout.pipe(
+    new Prebuffer(Math.floor(WAV_BYTES_PER_SECOND * Math.max(0, prebufferSeconds))),
+  );
+  const kill = () => {
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      /* ignore */
+    }
+  };
+  out.once('close', kill);
+  out.once('error', kill);
+  proc.once('close', () => out.destroy());
+  return out;
+}
+
 // Order matters: cheaper / more permissive clients first. Added MWEB and
 // WEB_EMBEDDED for the videos that ANDROID_VR / WEB can't see directly.
 const INNERTUBE_CLIENTS_BASE = [
@@ -597,6 +684,8 @@ module.exports = {
   streamUrlThroughFfmpeg,
   streamLocalFileThroughFfmpeg,
   streamNodeThroughFfmpeg,
+  streamNodeToPcmProcess,
+  streamPcmThroughWavFfmpeg,
   resolveDirectUrl,
   tryDownloadStream,
   tryYtdlpStream,
