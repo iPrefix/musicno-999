@@ -1,12 +1,13 @@
 /**
- * Resilient SABR playback for datacenter IPs that kill each session at ~1MB/~20s.
+ * Resilient SABR playback for datacenter IPs that kill each session at ~20s.
  *
- * Evidence (Cybrancee): Adaptive Range and SABR both die near 917–952KB. Refreshing
- * Adaptive URLs cannot continue past that byte offset. SABR's getState()/resume
- * can continue from playerTimeMs with a fresh ABR URL.
+ * Cybrancee evidence:
+ *   - Session dies with "No media parts" after ~20s of audible audio
+ *   - getState().playerTimeMs lied (reported 60001ms) while only ~20s decoded
+ *   - Full state restore then stuck at 60001 with zero progress
  *
- * Strategy: chain SABR sessions → decode each to raw PCM → one continuous WAV
- * for discord-player (PCM concat is gapless; WebM concat is not).
+ * Fix: measure REAL progress from PCM bytes written, then start a FRESH SABR
+ * session that seeks via playerTimeMs (no getState restore).
  */
 const { PassThrough } = require('node:stream');
 const { createYoutubeSabrSession } = require('./youtubeSabrStream');
@@ -15,13 +16,14 @@ const {
   streamPcmThroughWavFfmpeg,
 } = require('./youtubeCreateStreamUrl');
 
-const MAX_SESSIONS = 40;
+const MAX_SESSIONS = 50;
+const PCM_BYTES_PER_MS = (48000 * 2 * 2) / 1000; // 48kHz · stereo · s16le
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function pipePcmToPass(proc, pcmPass) {
+function pipePcmToPass(proc, pcmPass, onBytes) {
   return new Promise((resolve) => {
     let settled = false;
     const done = () => {
@@ -32,6 +34,7 @@ function pipePcmToPass(proc, pcmPass) {
 
     proc.stdout.on('data', (chunk) => {
       if (!chunk?.length || pcmPass.destroyed) return;
+      onBytes?.(chunk.length);
       if (!pcmPass.write(chunk)) {
         proc.stdout.pause();
         pcmPass.once('drain', () => proc.stdout.resume());
@@ -52,9 +55,9 @@ async function createResilientSabrStream(innertube, trackUrl, botName) {
   const wavOut = streamPcmThroughWavFfmpeg(pcmPass, { prebufferSeconds: 1 });
 
   const runner = (async () => {
-    let resumeState = null;
-    let lastTimeMs = 0;
+    let seekToMs = 0;
     let durationMs = 0;
+    let stalledSessions = 0;
 
     for (let session = 1; session <= MAX_SESSIONS; session++) {
       if (pcmPass.destroyed || wavOut.destroyed) return;
@@ -62,73 +65,64 @@ async function createResilientSabrStream(innertube, trackUrl, botName) {
       let handle;
       try {
         handle = await createYoutubeSabrSession(innertube, trackUrl, botName, {
-          resumeState,
+          seekToMs,
         });
       } catch (err) {
         console.warn(
           `[${botName}] SABR resilient session ${session} start failed:`,
           err?.message || err,
         );
-        break;
+        stalledSessions += 1;
+        if (stalledSessions >= 3) break;
+        await sleep(1000 * stalledSessions);
+        continue;
       }
 
       if (handle.durationMs > 0) durationMs = handle.durationMs;
 
-      const poll = setInterval(() => {
-        try {
-          const st = handle.getState();
-          if (st && st.playerTimeMs != null) resumeState = st;
-        } catch {
-          /* ignore */
-        }
-      }, 700);
-
+      let sessionPcmBytes = 0;
       const pcmProc = streamNodeToPcmProcess(handle.nodeStream);
-      await pipePcmToPass(pcmProc, pcmPass);
-      clearInterval(poll);
+      await pipePcmToPass(pcmProc, pcmPass, (n) => {
+        sessionPcmBytes += n;
+      });
 
-      try {
-        const st = handle.getState();
-        if (st) resumeState = st;
-      } catch {
-        /* ignore */
-      }
       try {
         handle.abort();
       } catch {
         /* ignore */
       }
 
-      const timeMs = Number(resumeState?.playerTimeMs) || lastTimeMs;
-      const dur = durationMs || Number(resumeState?.durationMs) || 0;
+      const sessionMs = Math.floor(sessionPcmBytes / PCM_BYTES_PER_MS);
+      const totalMs = seekToMs + sessionMs;
       console.log(
-        `[${botName}] SABR resilient session ${session} ended at ${timeMs}ms` +
-          (dur ? ` / ${dur}ms` : ''),
+        `[${botName}] SABR resilient session ${session}: +${sessionMs}ms pcm ` +
+          `(now ${totalMs}ms` +
+          (durationMs ? ` / ${durationMs}ms` : '') +
+          `, seek was ${seekToMs}ms)`,
       );
 
-      if (dur > 0 && timeMs >= dur - 1500) {
+      if (durationMs > 0 && totalMs >= durationMs - 1500) {
         console.log(`[${botName}] SABR resilient: reached end of track`);
         break;
       }
 
-      // Resume failed and restarted from 0 after we already had progress.
-      if (session > 1 && timeMs + 2000 < lastTimeMs) {
+      // Almost no audio this session — cooldown and retry same seek a few times.
+      if (sessionMs < 1500) {
+        stalledSessions += 1;
         console.warn(
-          `[${botName}] SABR resilient: resume reset backwards (${timeMs} < ${lastTimeMs}) — stopping`,
+          `[${botName}] SABR resilient: session produced only ${sessionMs}ms — ` +
+            `retry seek ${seekToMs}ms (${stalledSessions}/5)`,
         );
-        break;
+        if (stalledSessions >= 5) break;
+        await sleep(1500 * stalledSessions);
+        continue;
       }
 
-      // No progress this session.
-      if (session > 1 && timeMs <= lastTimeMs + 500) {
-        console.warn(
-          `[${botName}] SABR resilient: no progress beyond ${lastTimeMs}ms — stopping`,
-        );
-        break;
-      }
-
-      lastTimeMs = timeMs;
-      await sleep(250);
+      stalledSessions = 0;
+      // Next session starts slightly before the end of what we actually heard,
+      // so a tiny overlap is OK (better than a gap / skip).
+      seekToMs = Math.max(0, totalMs - 400);
+      await sleep(400);
     }
 
     if (!pcmPass.destroyed) pcmPass.end();

@@ -280,6 +280,7 @@ async function startSabrFromConfig(innertube, videoId, botName, config) {
     rawOnly,
     sessionMode,
     resumeState,
+    seekToMs,
     durationMs,
   } = config;
   const serverAbrStream = new SabrStream({
@@ -300,6 +301,20 @@ async function startSabrFromConfig(innertube, videoId, botName, config) {
     } catch {
       /* ignore */
     }
+  }
+
+  // Force ABR timeline to continue from seekToMs. A fresh session's
+  // getTotalDownloadedDuration() is relative to this session (starts at 0),
+  // so we offset it: absoluteTime = seekMs + sessionRelativeMs.
+  const seekMs = Math.max(0, Number(seekToMs) || 0);
+  if (seekMs > 0 && typeof serverAbrStream.fetchAndProcessSegments === 'function') {
+    const origFetch = serverAbrStream.fetchAndProcessSegments.bind(serverAbrStream);
+    serverAbrStream.fetchAndProcessSegments = async (abrState, audioFormat, videoFormat) => {
+      const relativeMs = parseInt(abrState.playerTimeMs, 10) || 0;
+      abrState.playerTimeMs = String(seekMs + relativeMs);
+      return origFetch(abrState, audioFormat, videoFormat);
+    };
+    console.log(`[${botName}] SABR seeking to ${seekMs}ms for ${videoId}`);
   }
 
   // googlevideo's SabrStream.start() does:
@@ -344,10 +359,12 @@ async function startSabrFromConfig(innertube, videoId, botName, config) {
   });
 
   const startOpts = { ...SABR_OPTIONS };
-  if (resumeState && typeof resumeState === 'object') {
+  // Only use full state restore when explicitly provided AND no seekToMs
+  // (seek path must start fresh formats + inject playerTimeMs).
+  if (!seekMs && resumeState && typeof resumeState === 'object') {
     startOpts.state = resumeState;
     console.log(
-      `[${botName}] SABR resuming at playerTimeMs=${resumeState.playerTimeMs || 0} for ${videoId}`,
+      `[${botName}] SABR resuming state at playerTimeMs=${resumeState.playerTimeMs || 0} for ${videoId}`,
     );
   }
 
@@ -413,7 +430,8 @@ async function createYoutubeSabrSession(innertube, trackUrl, botName, opts = {})
   return sabrStartMutex.runExclusive(() =>
     createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, {
       sessionMode: true,
-      resumeState: opts.resumeState || null,
+      seekToMs: opts.seekToMs || 0,
+      resumeState: null, // never use full state restore for resilient chain
     }),
   );
 }
@@ -425,6 +443,7 @@ async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, opt
   const rawOnly = Boolean(opts.rawOnly);
   const sessionMode = Boolean(opts.sessionMode);
   const resumeState = opts.resumeState || null;
+  const seekToMs = Math.max(0, Number(opts.seekToMs) || 0);
   const videoId = extractYoutubeVideoId(trackUrl);
   if (!videoId) throw new Error('Invalid YouTube URL for SABR: ' + trackUrl);
 
@@ -476,7 +495,7 @@ async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, opt
       ?.video_playback_ustreamer_config;
   const sabrFromInfo = metadata.streaming_data?.adaptive_formats?.map(buildSabrFormat) || [];
 
-  const cfgBase = { rawOnly, sessionMode, resumeState, durationMs, poToken };
+  const cfgBase = { rawOnly, sessionMode, resumeState, seekToMs, durationMs, poToken };
 
   if (rawSabrUrl && uStreamConfig && sabrFromInfo.length) {
     const serverAbrStreamingUrl = await decipherStreamingUrl(innertube, rawSabrUrl);
