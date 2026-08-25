@@ -11,7 +11,7 @@ const { BG, buildURL, GOOG_API_KEY, USER_AGENT } = require('bgutils-js');
 const { SabrStream } = require('googlevideo/sabr-stream');
 const { buildSabrFormat, EnabledTrackTypes } = require('googlevideo/utils');
 const { YTNodes, Constants } = require('youtubei.js');
-const { extractYoutubeVideoId } = require('./youtubeCreateStreamUrl');
+const { extractYoutubeVideoId, streamNodeThroughFfmpeg } = require('./youtubeCreateStreamUrl');
 const { botGuardMutex, sabrStartMutex } = require('./asyncMutex');
 
 const YOUTUBE_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
@@ -336,7 +336,8 @@ async function startSabrFromConfig(innertube, videoId, botName, config) {
       /* ignore */
     }
   });
-  return nodeStream;
+  // Decode + 4s jitter buffer so brief SABR gaps don't become Opus buzz.
+  return streamNodeThroughFfmpeg(nodeStream, { prebufferSeconds: 4 });
 }
 
 /**

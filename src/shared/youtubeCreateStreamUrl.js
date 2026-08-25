@@ -183,6 +183,64 @@ function streamUrlThroughFfmpeg(url) {
   return out;
 }
 
+/**
+ * Pipe a Node readable (e.g. SABR WebM) through FFmpeg → prebuffered WAV.
+ * Absorbs brief SABR blips; when SABR dies completely the track still ends,
+ * but without as much Opus buzz from a truncated container.
+ */
+function streamNodeThroughFfmpeg(inputStream, { prebufferSeconds = 4 } = {}) {
+  const args = [
+    '-nostdin',
+    '-hide_banner',
+    '-loglevel', 'warning',
+    '-i', 'pipe:0',
+    '-vn',
+    '-af', 'alimiter=limit=0.9:level=0',
+    '-ar', '48000',
+    '-ac', '2',
+    '-f', 'wav',
+    'pipe:1',
+  ];
+  const proc = spawn(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+
+  let firstErrLogged = false;
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (chunk) => {
+    for (const raw of String(chunk).split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || isBenignFfmpegLine(line)) continue;
+      if (!firstErrLogged) {
+        console.warn('[ytStream]', line);
+        firstErrLogged = true;
+      }
+    }
+  });
+
+  inputStream.pipe(proc.stdin);
+  inputStream.on('error', () => {
+    try {
+      proc.stdin.destroy();
+    } catch {
+      /* ignore */
+    }
+  });
+
+  const out = proc.stdout.pipe(
+    new Prebuffer(Math.floor(WAV_BYTES_PER_SECOND * prebufferSeconds)),
+  );
+  const kill = () => {
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      /* ignore */
+    }
+  };
+  out.once('close', kill);
+  out.once('error', kill);
+  proc.once('close', () => out.destroy());
+  return out;
+}
+
 // Order matters: cheaper / more permissive clients first. Added MWEB and
 // WEB_EMBEDDED for the videos that ANDROID_VR / WEB can't see directly.
 const INNERTUBE_CLIENTS_BASE = [
@@ -481,6 +539,8 @@ function extractYoutubeVideoId(trackUrl) {
 module.exports = {
   getYoutubeFfmpegStreamUrl,
   getYoutubeBufferedStream,
+  streamUrlThroughFfmpeg,
+  streamNodeThroughFfmpeg,
   resolveDirectUrl,
   tryDownloadStream,
   tryYtdlpStream,

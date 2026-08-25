@@ -1,11 +1,17 @@
 /**
- * Adaptive range-stream fallback (from discord-player-youtubei's createAdaptiveStream).
+ * Adaptive range-stream / direct-URL fallback.
  * Uses PoToken + InnerTube clients that still work on many datacenter IPs.
+ *
+ * Important: googlevideo often rejects HTTP HEAD even when Range GET works.
+ * We probe with a tiny byte-range request, then prefer resilient FFmpeg on the URL.
  */
-const { Readable } = require('node:stream');
+const { Readable, PassThrough } = require('node:stream');
 const { Constants, Utils } = require('youtubei.js');
 const { getWebPoMinter } = require('./youtubeSabrStream');
-const { extractYoutubeVideoId } = require('./youtubeCreateStreamUrl');
+const {
+  extractYoutubeVideoId,
+  streamUrlThroughFfmpeg,
+} = require('./youtubeCreateStreamUrl');
 const { loadYoutubeCookie } = require('./youtubeCookie');
 
 const TEN_MB = 1048576 * 10;
@@ -33,8 +39,8 @@ function adaptiveClients() {
   ];
 }
 
-function streamHeaders() {
-  const headers = { ...Constants.STREAM_HEADERS };
+function streamHeaders(extra = {}) {
+  const headers = { ...Constants.STREAM_HEADERS, ...extra };
   const cookie = loadYoutubeCookie();
   if (cookie) headers.Cookie = cookie;
   headers.Referer = 'https://www.youtube.com';
@@ -63,7 +69,11 @@ class AdaptiveStream extends Readable {
             headers: streamHeaders(),
             signal: abortController.signal,
           });
-          if (!getReq.body) throw new Error(`Adaptive download failed at ${Math.round((start / size) * 100)}%`);
+          if (!getReq.ok || !getReq.body) {
+            throw new Error(
+              `Adaptive download failed at ${Math.round((start / size) * 100)}% (HTTP ${getReq.status})`,
+            );
+          }
           for await (const chunk of Utils.streamToIterable(getReq.body)) {
             this.push(Buffer.from(chunk));
           }
@@ -83,6 +93,63 @@ class AdaptiveStream extends Readable {
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/** Tiny Range GET — HEAD is often 403 on googlevideo even when streaming works. */
+async function probeUrlOk(innertube, url) {
+  const res = await innertube.session.http.fetch_function(url, {
+    headers: streamHeaders({ Range: 'bytes=0-2047' }),
+    method: 'GET',
+  });
+  if (!(res.status === 200 || res.status === 206) || !res.body) {
+    try {
+      res.body.cancel?.();
+    } catch {
+      /* ignore */
+    }
+    return { ok: false, status: res.status };
+  }
+  // Drain a bit then cancel so we don't leave the socket hanging.
+  try {
+    const reader = res.body.getReader?.();
+    if (reader) {
+      await reader.read();
+      await reader.cancel();
+    } else {
+      res.body.cancel?.();
+    }
+  } catch {
+    /* ignore */
+  }
+  return { ok: true, status: res.status };
+}
+
+async function fullUrlStream(innertube, url) {
+  const res = await innertube.session.http.fetch_function(url, {
+    headers: streamHeaders(),
+  });
+  if (!res.ok || !res.body) return null;
+  if (typeof Readable.fromWeb === 'function') {
+    try {
+      return Readable.fromWeb(res.body);
+    } catch {
+      /* fall through */
+    }
+  }
+  const out = new PassThrough();
+  (async () => {
+    try {
+      for await (const chunk of Utils.streamToIterable(res.body)) {
+        if (!out.write(Buffer.from(chunk))) {
+          await new Promise((r) => out.once('drain', r));
+        }
+      }
+      out.end();
+    } catch (err) {
+      out.destroy(err);
+    }
+  })();
+  return out;
 }
 
 /**
@@ -110,35 +177,74 @@ async function tryAdaptivePoStream(innertube, trackUrl, botName) {
 
       const info = await innertube.getBasicInfo(videoId, {
         client: cfg.client,
-        po_token: poToken,
+        ...(poToken ? { po_token: poToken } : {}),
       });
 
       const format = info.chooseFormat({
         format: 'any',
         quality: 'best',
         type: 'audio',
-        po_token: poToken,
+        ...(poToken ? { po_token: poToken } : {}),
       });
 
-      if (!format?.url || !format.content_length) continue;
+      if (!format) {
+        console.warn(`[${botName}] Adaptive ${cfg.client}: no audio format`);
+        continue;
+      }
 
-      const url = cfg.requireDecipher
-        ? await format.decipher(innertube.session.player)
-        : format.url;
+      let url = format.url;
+      if (cfg.requireDecipher || !url) {
+        try {
+          url = await format.decipher(innertube.session.player);
+        } catch (err) {
+          console.warn(
+            `[${botName}] Adaptive ${cfg.client}: decipher failed:`,
+            err?.message || err,
+          );
+          continue;
+        }
+      }
+      if (!url || !String(url).startsWith('http')) {
+        console.warn(`[${botName}] Adaptive ${cfg.client}: no playable URL`);
+        continue;
+      }
 
-      const head = await innertube.session.http.fetch_function(url, {
-        headers: streamHeaders(),
-        method: 'HEAD',
-      });
-      if (!head.ok) continue;
+      const probe = await probeUrlOk(innertube, url);
+      if (!probe.ok) {
+        console.warn(
+          `[${botName}] Adaptive ${cfg.client}: media probe HTTP ${probe.status}`,
+        );
+        continue;
+      }
 
-      console.log(`[${botName}] Adaptive PoToken stream (${cfg.client}) for ${videoId}`);
-      return new AdaptiveStream(innertube, url, info.cpn, format.content_length);
+      // Prefer resilient FFmpeg + prebuffer on the resolved URL (less buzz).
+      try {
+        const ff = streamUrlThroughFfmpeg(url);
+        console.log(
+          `[${botName}] Adaptive PoToken stream (${cfg.client}→FFmpeg) for ${videoId}`,
+        );
+        return ff;
+      } catch (err) {
+        console.warn(
+          `[${botName}] Adaptive ${cfg.client} FFmpeg wrap failed:`,
+          err?.message || err,
+        );
+      }
+
+      const size = Number(format.content_length) || 0;
+      if (size > 0) {
+        console.log(`[${botName}] Adaptive PoToken stream (${cfg.client}→range) for ${videoId}`);
+        return new AdaptiveStream(innertube, url, info.cpn, size);
+      }
+
+      const full = await fullUrlStream(innertube, url);
+      if (full) {
+        console.log(`[${botName}] Adaptive PoToken stream (${cfg.client}→full) for ${videoId}`);
+        return full;
+      }
+      console.warn(`[${botName}] Adaptive ${cfg.client}: could not open media URL`);
     } catch (err) {
-      console.warn(
-        `[${botName}] Adaptive ${cfg.client} failed:`,
-        err?.message || err,
-      );
+      console.warn(`[${botName}] Adaptive ${cfg.client} failed:`, err?.message || err);
     }
   }
 
