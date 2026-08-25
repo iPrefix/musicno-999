@@ -184,6 +184,61 @@ function streamUrlThroughFfmpeg(url) {
 }
 
 /**
+ * Play a local audio file through FFmpeg → prebuffered WAV.
+ * Used after a full YouTube download to disk (host-safe: no mid-song CDN cuts).
+ */
+function streamLocalFileThroughFfmpeg(filePath, { unlinkOnClose = false, prebufferSeconds = 1 } = {}) {
+  const args = [
+    '-nostdin',
+    '-hide_banner',
+    '-loglevel', 'warning',
+    '-i', filePath,
+    '-vn',
+    '-af', 'alimiter=limit=0.9:level=0',
+    '-ar', '48000',
+    '-ac', '2',
+    '-f', 'wav',
+    'pipe:1',
+  ];
+  const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+
+  let firstErrLogged = false;
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (chunk) => {
+    for (const raw of String(chunk).split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || isBenignFfmpegLine(line)) continue;
+      if (!firstErrLogged) {
+        console.warn('[ytStream]', line);
+        firstErrLogged = true;
+      }
+    }
+  });
+
+  const out = proc.stdout.pipe(
+    new Prebuffer(Math.floor(WAV_BYTES_PER_SECOND * Math.max(0, prebufferSeconds))),
+  );
+  const cleanup = () => {
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      /* ignore */
+    }
+    if (unlinkOnClose) {
+      try {
+        require('node:fs').unlinkSync(filePath);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  out.once('close', cleanup);
+  out.once('error', cleanup);
+  proc.once('close', () => out.destroy());
+  return out;
+}
+
+/**
  * Pipe a Node readable (e.g. SABR WebM) through FFmpeg → prebuffered WAV.
  * Absorbs brief SABR blips; when SABR dies completely the track still ends,
  * but without as much Opus buzz from a truncated container.
@@ -540,6 +595,7 @@ module.exports = {
   getYoutubeFfmpegStreamUrl,
   getYoutubeBufferedStream,
   streamUrlThroughFfmpeg,
+  streamLocalFileThroughFfmpeg,
   streamNodeThroughFfmpeg,
   resolveDirectUrl,
   tryDownloadStream,

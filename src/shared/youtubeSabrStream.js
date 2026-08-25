@@ -336,6 +336,10 @@ async function startSabrFromConfig(innertube, videoId, botName, config) {
       /* ignore */
     }
   });
+  if (config.rawOnly) {
+    // Caller will fully buffer to disk — do not live-pipe through FFmpeg.
+    return nodeStream;
+  }
   // Decode + 4s jitter buffer so brief SABR gaps don't become Opus buzz.
   return streamNodeThroughFfmpeg(nodeStream, { prebufferSeconds: 4 });
 }
@@ -345,13 +349,26 @@ async function startSabrFromConfig(innertube, videoId, botName, config) {
  */
 async function createYoutubeSabrStream(innertube, trackUrl, botName) {
   // One SABR start at a time across the fleet — concurrent BotGuard/APF kills streams.
-  return sabrStartMutex.runExclusive(() => createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName));
+  return sabrStartMutex.runExclusive(() =>
+    createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, { rawOnly: false }),
+  );
+}
+
+/**
+ * Raw SABR bytes (no FFmpeg) — for full download-to-disk before play.
+ * @returns {Promise<import('node:stream').Readable>}
+ */
+async function createYoutubeSabrRawStream(innertube, trackUrl, botName) {
+  return sabrStartMutex.runExclusive(() =>
+    createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, { rawOnly: true }),
+  );
 }
 
 /**
  * @returns {Promise<import('node:stream').Readable>}
  */
-async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName) {
+async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, opts = {}) {
+  const rawOnly = Boolean(opts.rawOnly);
   const videoId = extractYoutubeVideoId(trackUrl);
   if (!videoId) throw new Error('Invalid YouTube URL for SABR: ' + trackUrl);
 
@@ -404,6 +421,7 @@ async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName) {
         videoPlaybackUstreamerConfig: uStreamConfig,
         sabrFormats: sabrFromInfo,
         poToken,
+        rawOnly,
       });
     }
   }
@@ -444,11 +462,13 @@ async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName) {
     videoPlaybackUstreamerConfig,
     sabrFormats,
     poToken,
+    rawOnly,
   });
 }
 
 module.exports = {
   createYoutubeSabrStream,
+  createYoutubeSabrRawStream,
   resetBotGuardState,
   getWebPoMinter,
   ensureYoutubePlayer,
