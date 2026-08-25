@@ -96,7 +96,7 @@ async function createMusicBot(token, botName) {
 
       console.log(
         useNativeStream
-          ? `[${botName}] YouTube: host chain (FFmpeg/Adaptive first when cookie works; SABR last)`
+          ? `[${botName}] YouTube: host chain (Adaptive → download → FFmpeg → SABR)`
           : `[${botName}] YouTube: local chain (FFmpeg → Adaptive → download → SABR)`,
       );
       await player.extractors.register(SoundCloudExtractor, {});

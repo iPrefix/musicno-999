@@ -75,14 +75,24 @@ class Prebuffer extends Transform {
  * encode step coloring the audio.
  */
 function buildYoutubeFfmpegArgs(url) {
-  return [
+  const args = [
     '-nostdin',
     '-hide_banner',
     '-loglevel', 'warning',
     // Resilient HTTP input — the part discord-player's default path lacks.
     ...ffmpegReconnectArgs({ delayMax: 2 }),
     '-rw_timeout', '15000000', // 15s — abandon a truly dead connection
-    '-user_agent', 'Mozilla/5.0',
+    '-user_agent',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  ];
+
+  // Datacenter hosts often 403 googlevideo without a browser Cookie + Referer.
+  const cookie = loadYoutubeCookie();
+  const headerLines = ['Referer: https://www.youtube.com\r\n', 'Origin: https://www.youtube.com\r\n'];
+  if (cookie) headerLines.push(`Cookie: ${cookie}\r\n`);
+  args.push('-headers', headerLines.join(''));
+
+  args.push(
     '-i', url,
     '-vn',
     // Clip protection for the Opus encoder. Modern music (esp. loudness-maximized
@@ -97,7 +107,8 @@ function buildYoutubeFfmpegArgs(url) {
     '-ac', '2',
     '-f', 'wav',
     'pipe:1',
-  ];
+  );
+  return args;
 }
 
 /**

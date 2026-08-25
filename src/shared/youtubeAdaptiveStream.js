@@ -19,11 +19,27 @@ const RELIABLE_CLIENTS = [
 ];
 
 function adaptiveClients() {
-  if (!loadYoutubeCookie()) return RELIABLE_CLIENTS;
+  // MWEB has been the most reliable Adaptive client on Cybrancee with a cookie.
+  if (!loadYoutubeCookie()) {
+    return [
+      { client: 'MWEB', requirePoToken: true, requireDecipher: true },
+      ...RELIABLE_CLIENTS.filter((c) => c.client !== 'MWEB'),
+    ];
+  }
   return [
+    { client: 'MWEB', requirePoToken: true, requireDecipher: true },
     { client: 'WEB', requirePoToken: false, requireDecipher: true },
-    ...RELIABLE_CLIENTS.filter((c) => c.client !== 'WEB'),
+    ...RELIABLE_CLIENTS.filter((c) => c.client !== 'MWEB' && c.client !== 'WEB'),
   ];
+}
+
+function streamHeaders() {
+  const headers = { ...Constants.STREAM_HEADERS };
+  const cookie = loadYoutubeCookie();
+  if (cookie) headers.Cookie = cookie;
+  headers.Referer = 'https://www.youtube.com';
+  headers.Origin = 'https://www.youtube.com';
+  return headers;
 }
 
 /** @param {import('youtubei.js').Innertube} innertube @param {string} url @param {string} cpn @param {number} size */
@@ -44,7 +60,7 @@ class AdaptiveStream extends Readable {
         const fUrl = `${url}&cpn=${cpn}&range=${start}-${end || ''}`;
         try {
           const getReq = await innertube.session.http.fetch_function(fUrl, {
-            headers: Constants.STREAM_HEADERS,
+            headers: streamHeaders(),
             signal: abortController.signal,
           });
           if (!getReq.body) throw new Error(`Adaptive download failed at ${Math.round((start / size) * 100)}%`);
@@ -111,7 +127,7 @@ async function tryAdaptivePoStream(innertube, trackUrl, botName) {
         : format.url;
 
       const head = await innertube.session.http.fetch_function(url, {
-        headers: Constants.STREAM_HEADERS,
+        headers: streamHeaders(),
         method: 'HEAD',
       });
       if (!head.ok) continue;

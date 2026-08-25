@@ -12,6 +12,7 @@ const { SabrStream } = require('googlevideo/sabr-stream');
 const { buildSabrFormat, EnabledTrackTypes } = require('googlevideo/utils');
 const { YTNodes, Constants } = require('youtubei.js');
 const { extractYoutubeVideoId } = require('./youtubeCreateStreamUrl');
+const { botGuardMutex, sabrStartMutex } = require('./asyncMutex');
 
 const YOUTUBE_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
 const SABR_OPTIONS = {
@@ -201,17 +202,19 @@ async function initializeBotGuard(innertube, { forceRefresh } = {}) {
 }
 
 async function getWebPoMinter(innertube, options = {}) {
-  const minter = await initializeBotGuard(innertube, options);
-  return {
-    generatePlaceholder(binding) {
-      if (!binding) throw new Error('Content binding is required to mint a WebPo Token');
-      return BG.PoToken.generateColdStartToken(binding);
-    },
-    async mint(binding) {
-      if (!binding) throw new Error('Content binding is required to mint a WebPo Token');
-      return minter.mintAsWebsafeString(binding);
-    },
-  };
+  return botGuardMutex.runExclusive(async () => {
+    const minter = await initializeBotGuard(innertube, options);
+    return {
+      generatePlaceholder(binding) {
+        if (!binding) throw new Error('Content binding is required to mint a WebPo Token');
+        return BG.PoToken.generateColdStartToken(binding);
+      },
+      async mint(binding) {
+        if (!binding) throw new Error('Content binding is required to mint a WebPo Token');
+        return minter.mintAsWebsafeString(binding);
+      },
+    };
+  });
 }
 
 function toNodeReadable(webStream) {
@@ -340,6 +343,14 @@ async function startSabrFromConfig(innertube, videoId, botName, config) {
  * @returns {Promise<import('node:stream').Readable>}
  */
 async function createYoutubeSabrStream(innertube, trackUrl, botName) {
+  // One SABR start at a time across the fleet — concurrent BotGuard/APF kills streams.
+  return sabrStartMutex.runExclusive(() => createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName));
+}
+
+/**
+ * @returns {Promise<import('node:stream').Readable>}
+ */
+async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName) {
   const videoId = extractYoutubeVideoId(trackUrl);
   if (!videoId) throw new Error('Invalid YouTube URL for SABR: ' + trackUrl);
 
@@ -362,7 +373,7 @@ async function createYoutubeSabrStream(innertube, trackUrl, botName) {
 
   // Try several InnerTube clients — WEB often works with a browser cookie when
   // the default session client returns empty streaming_data on datacenter IPs.
-  const infoClients = ['WEB', 'ANDROID_VR', 'MWEB', 'ANDROID'];
+  const infoClients = ['WEB', 'MWEB', 'ANDROID_VR', 'ANDROID'];
   let metadata = null;
   for (const client of infoClients) {
     const info = await innertube.getBasicInfo(videoId, { client }).catch(() => null);

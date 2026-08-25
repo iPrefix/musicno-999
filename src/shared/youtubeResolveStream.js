@@ -29,7 +29,10 @@ function watchdogOptsFor(label) {
   // SABR often emits a tiny first chunk then dies under multi-bot load —
   // require a short healthy window before we commit to it.
   if (/^SABR/i.test(label)) {
-    return { minBytes: 48 * 1024, stableMs: 1500 };
+    return { minBytes: 64 * 1024, stableMs: 2500 };
+  }
+  if (/^Adaptive/i.test(label)) {
+    return { minBytes: 32 * 1024, stableMs: 500 };
   }
   return { minBytes: 8 * 1024, stableMs: 0 };
 }
@@ -61,14 +64,15 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
   /** @type {Array<[string, () => Promise<import('node:stream').Readable|null>]>} */
   let steps;
   if (onHost && hasCookie) {
-    // Cookie works on this IP → prefer stable HTTP/FFmpeg paths. SABR last.
+    // Cookie works — Adaptive (esp. MWEB) is more stable than SABR for multi-bot.
+    // Direct FFmpeg URLs often 403 on datacenter IPs unless Cookie headers work.
     steps = [
-      ['resilient FFmpeg', () => getYoutubeBufferedStream(innertube, videoId, track.title)],
       ['Adaptive PoToken', () => tryAdaptivePoStream(innertube, track.url, botName)],
       [
         'innertube.download',
         () => tryDownloadStream(innertube, videoId, { poToken, botName }),
       ],
+      ['resilient FFmpeg', () => getYoutubeBufferedStream(innertube, videoId, track.title)],
       ['SABR (PoToken)', () => createYoutubeSabrStream(innertube, track.url, botName)],
       ['yt-dlp + cookie', () => tryYtdlpStream(videoId, botName)],
     ];
