@@ -16,7 +16,7 @@
  */
 
 const { spawn } = require('node:child_process');
-const { Readable, Transform } = require('node:stream');
+const { Readable, Transform, PassThrough } = require('node:stream');
 const { resolveFfmpegPath, ffmpegReconnectArgs } = require('./ffmpegPath');
 const { loadYoutubeCookie, resolveCookieFilePath, cookieFileExists } = require('./youtubeCookie');
 const ffmpegPath = resolveFfmpegPath();
@@ -317,18 +317,36 @@ async function getYoutubeBufferedStream(innertube, videoId, titleForError) {
   throw new Error('No direct audio URL found for: ' + (titleForError || videoId));
 }
 
+/** Skip yt-dlp after hosts with Python < 3.10 (yt-dlp hard-requires 3.10+). */
+let ytdlpDisabledReason = null;
+
+function redactCookieInText(text) {
+  return String(text || '')
+    .replace(/Cookie:[^\n'"]*/gi, 'Cookie:[redacted]')
+    .replace(/--add-header[^\n]*/gi, '--add-header Cookie:[redacted]')
+    .slice(0, 400);
+}
+
 /**
  * Last-resort stream via bundled yt-dlp (youtube-dl-exec). Uses Netscape
- * cookies.txt
- * (YOUTUBE_COOKIE_FILE) or a Cookie header (YOUTUBE_COOKIE).
+ * cookies.txt (YOUTUBE_COOKIE_FILE) or a Cookie header (YOUTUBE_COOKIE).
+ * Must never throw/reject unhandled — on Cybrancee, yt-dlp crashes with
+ * Python 3.9 and previously killed the whole Node process.
  */
 async function tryYtdlpStream(videoId, botName) {
+  if (ytdlpDisabledReason) {
+    if (botName) {
+      console.warn(`[${botName}] yt-dlp skipped: ${ytdlpDisabledReason}`);
+    }
+    return null;
+  }
   if (!loadYoutubeCookie() && !cookieFileExists()) return null;
 
   let youtubedl;
   try {
     youtubedl = require('youtube-dl-exec');
   } catch {
+    ytdlpDisabledReason = 'youtube-dl-exec not installed';
     return null;
   }
 
@@ -353,18 +371,74 @@ async function tryYtdlpStream(videoId, botName) {
 
   try {
     const dl = youtubedl.exec(`https://youtu.be/${videoId}`, opts);
+    // CRITICAL: youtube-dl-exec rejects the promise on non-zero exit. Without
+    // an immediate catch, that unhandled rejection crashes Node (seen on
+    // Cybrancee with Python 3.9 / yt-dlp ImportError).
+    const fail = new Promise((resolve) => {
+      Promise.resolve(dl).then(
+        () => resolve(null),
+        (err) => {
+          const raw =
+            err?.stderr ||
+            err?.message ||
+            (err && String(err)) ||
+            'yt-dlp failed';
+          const safe = redactCookieInText(raw);
+          if (/unsupported version of Python|Python versions 3\.10/i.test(safe)) {
+            ytdlpDisabledReason =
+              'host Python is < 3.10 (yt-dlp requires 3.10+); fallback disabled';
+          }
+          resolve(safe);
+        },
+      );
+    });
+
     const stream = dl.stdout;
-    if (!stream) return null;
+    if (!stream) {
+      const errMsg = await fail;
+      if (botName && errMsg) console.warn(`[${botName}] yt-dlp fallback failed:`, errMsg);
+      return null;
+    }
+
+    const firstChunk = await Promise.race([
+      new Promise((resolve) => {
+        stream.once('data', (chunk) => resolve(chunk));
+        stream.once('error', () => resolve(null));
+        stream.once('end', () => resolve(null));
+      }),
+      fail.then((errMsg) => {
+        if (errMsg && botName) console.warn(`[${botName}] yt-dlp fallback failed:`, errMsg);
+        return null;
+      }),
+      new Promise((resolve) => setTimeout(() => resolve(null), 10_000)),
+    ]);
+
+    if (!firstChunk) {
+      try {
+        if (!dl.killed) dl.kill();
+      } catch {
+        /* ignore */
+      }
+      return null;
+    }
+
+    const out = new PassThrough();
+    out.push(firstChunk);
+    stream.pipe(out);
     const kill = () => {
-      if (!dl.killed) dl.kill();
+      try {
+        if (!dl.killed) dl.kill();
+      } catch {
+        /* ignore */
+      }
     };
-    stream.on('close', kill);
-    stream.on('error', kill);
-    stream.on('end', kill);
-    return stream;
+    out.on('close', kill);
+    out.on('error', kill);
+    stream.on('error', (err) => out.destroy(err));
+    return out;
   } catch (err) {
     if (botName) {
-      console.warn(`[${botName}] yt-dlp fallback failed:`, err?.message || err);
+      console.warn(`[${botName}] yt-dlp fallback failed:`, redactCookieInText(err?.message || err));
     }
     return null;
   }
