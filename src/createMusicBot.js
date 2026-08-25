@@ -178,11 +178,11 @@ async function createMusicBot(token, botName) {
       player.events.on('playerError', (queue, error, track) => {
         const msg = error?.message || String(error);
         console.error(`[${botName}] Player Error:`, msg, track?.url || '');
-        const userMsg =
-          /login required|LOGIN_REQUIRED|cookie/i.test(msg)
-            ? 'YouTube rejected this host (login required). Export a fresh YOUTUBE_COOKIE in .env — wrap the value in double quotes — then restart.'
-            : ar.playerError(msg);
-        queue.metadata?.channel?.send(userMsg);
+        // Never post cookie / .env / raw stream diagnostics in Discord chat.
+        if (/login required|LOGIN_REQUIRED|YOUTUBE_COOKIE|\.env|stream paths failed|ustreamer|SABR|PoToken/i.test(msg)) {
+          return;
+        }
+        queue.metadata?.channel?.send(ar.playFailed()).catch(() => {});
       });
 
       player.events.on('error', (queue, error) => {

@@ -117,12 +117,8 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
     }
   }
 
-  const loginRequired = errors.some((e) => /login required/i.test(e));
-  const hint = loginRequired
-    ? ' YouTube returned login-required — export a fresh YOUTUBE_COOKIE (wrap in double quotes in .env) and restart.'
-    : '';
   throw new Error(
-    `All YouTube stream paths failed for ${track.url} — ${errors.join(' | ')}.${hint}`,
+    `All YouTube stream paths failed for ${track.url} — ${errors.join(' | ')}`,
   );
 }
 
