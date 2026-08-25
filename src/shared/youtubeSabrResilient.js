@@ -1,13 +1,13 @@
 /**
- * Resilient SABR playback for datacenter IPs that kill each session at ~20s.
+ * Resilient SABR playback for datacenter IPs that kill each session mid-song.
  *
  * Cybrancee evidence:
- *   - Session dies with "No media parts" after ~20s of audible audio
- *   - getState().playerTimeMs lied (reported 60001ms) while only ~20s decoded
- *   - Full state restore then stuck at 60001 with zero progress
+ *   - Session from 0 often yields ~60s of PCM then dies
+ *   - Seek resume can add more (~10s) then may stall
+ *   - getState() resume is unreliable — use PCM-based seek only
  *
- * Fix: measure REAL progress from PCM bytes written, then start a FRESH SABR
- * session that seeks via playerTimeMs (no getState restore).
+ * When a seek returns 0ms: backstep the seek, refresh BotGuard, rotate client,
+ * wait for rate-limit cooldown, then retry.
  */
 const { PassThrough } = require('node:stream');
 const { createYoutubeSabrSession } = require('./youtubeSabrStream');
@@ -16,8 +16,9 @@ const {
   streamPcmThroughWavFfmpeg,
 } = require('./youtubeCreateStreamUrl');
 
-const MAX_SESSIONS = 50;
-const PCM_BYTES_PER_MS = (48000 * 2 * 2) / 1000; // 48kHz · stereo · s16le
+const MAX_SESSIONS = 60;
+const PCM_BYTES_PER_MS = (48000 * 2 * 2) / 1000;
+const CLIENT_ROTATION = ['WEB', 'MWEB', 'ANDROID_VR', 'ANDROID', 'TV'];
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -58,14 +59,20 @@ async function createResilientSabrStream(innertube, trackUrl, botName) {
     let seekToMs = 0;
     let durationMs = 0;
     let stalledSessions = 0;
+    let clientIdx = 0;
 
     for (let session = 1; session <= MAX_SESSIONS; session++) {
       if (pcmPass.destroyed || wavOut.destroyed) return;
+
+      const preferClient = CLIENT_ROTATION[clientIdx % CLIENT_ROTATION.length];
+      clientIdx += 1;
 
       let handle;
       try {
         handle = await createYoutubeSabrSession(innertube, trackUrl, botName, {
           seekToMs,
+          preferClient,
+          forceBotGuardRefresh: seekToMs > 0 || stalledSessions > 0,
         });
       } catch (err) {
         console.warn(
@@ -73,8 +80,9 @@ async function createResilientSabrStream(innertube, trackUrl, botName) {
           err?.message || err,
         );
         stalledSessions += 1;
-        if (stalledSessions >= 3) break;
-        await sleep(1000 * stalledSessions);
+        if (stalledSessions >= 8) break;
+        seekToMs = Math.max(0, seekToMs - 5000 * stalledSessions);
+        await sleep(2000 * stalledSessions);
         continue;
       }
 
@@ -92,13 +100,15 @@ async function createResilientSabrStream(innertube, trackUrl, botName) {
         /* ignore */
       }
 
-      const sessionMs = Math.floor(sessionPcmBytes / PCM_BYTES_PER_MS);
+      // Discount a little trailing PCM — truncated SABR webm can decode junk at the end.
+      const rawSessionMs = Math.floor(sessionPcmBytes / PCM_BYTES_PER_MS);
+      const sessionMs = Math.max(0, rawSessionMs >= 3000 ? rawSessionMs - 500 : rawSessionMs);
       const totalMs = seekToMs + sessionMs;
       console.log(
         `[${botName}] SABR resilient session ${session}: +${sessionMs}ms pcm ` +
           `(now ${totalMs}ms` +
           (durationMs ? ` / ${durationMs}ms` : '') +
-          `, seek was ${seekToMs}ms)`,
+          `, seek ${seekToMs}ms, client ${preferClient})`,
       );
 
       if (durationMs > 0 && totalMs >= durationMs - 1500) {
@@ -106,23 +116,27 @@ async function createResilientSabrStream(innertube, trackUrl, botName) {
         break;
       }
 
-      // Almost no audio this session — cooldown and retry same seek a few times.
       if (sessionMs < 1500) {
         stalledSessions += 1;
+        // Walk backwards — this seek position is blocked; earlier ones may still work.
+        const back = Math.min(20_000, 4000 + stalledSessions * 4000);
+        const prevSeek = seekToMs;
+        seekToMs = Math.max(0, seekToMs - back);
         console.warn(
-          `[${botName}] SABR resilient: session produced only ${sessionMs}ms — ` +
-            `retry seek ${seekToMs}ms (${stalledSessions}/5)`,
+          `[${botName}] SABR resilient: 0ms at seek ${prevSeek} — ` +
+            `backstep to ${seekToMs}ms, BotGuard refresh, wait (${stalledSessions}/10)`,
         );
-        if (stalledSessions >= 5) break;
-        await sleep(1500 * stalledSessions);
+        if (stalledSessions >= 10) break;
+        await sleep(2500 + stalledSessions * 1500);
         continue;
       }
 
       stalledSessions = 0;
-      // Next session starts slightly before the end of what we actually heard,
-      // so a tiny overlap is OK (better than a gap / skip).
-      seekToMs = Math.max(0, totalMs - 400);
-      await sleep(400);
+      // Small overlap so the next chunk joins cleanly.
+      seekToMs = Math.max(0, totalMs - 750);
+      // Short sessions near the rate-limit need a cooldown before the next seek.
+      const cool = sessionMs < 15_000 ? 2500 : 600;
+      await sleep(cool);
     }
 
     if (!pcmPass.destroyed) pcmPass.end();

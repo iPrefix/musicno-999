@@ -18,6 +18,8 @@ const YOUTUBE_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
 const SABR_OPTIONS = {
   audioQuality: 'AUDIO_QUALITY_MEDIUM',
   enabledTrackTypes: EnabledTrackTypes.AUDIO_ONLY,
+  maxRetries: 12,
+  stallDetectionMs: 20_000,
 };
 
 let domWindow;
@@ -427,13 +429,18 @@ async function createYoutubeSabrRawStream(innertube, trackUrl, botName) {
  * @returns {Promise<{ nodeStream: import('node:stream').Readable, getState: Function, abort: Function, durationMs: number, videoId: string }>}
  */
 async function createYoutubeSabrSession(innertube, trackUrl, botName, opts = {}) {
-  return sabrStartMutex.runExclusive(() =>
-    createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, {
+  return sabrStartMutex.runExclusive(async () => {
+    if (opts.forceBotGuardRefresh) {
+      resetBotGuardState();
+    }
+    return createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, {
       sessionMode: true,
       seekToMs: opts.seekToMs || 0,
-      resumeState: null, // never use full state restore for resilient chain
-    }),
-  );
+      preferClient: opts.preferClient || null,
+      forceBotGuardRefresh: Boolean(opts.forceBotGuardRefresh),
+      resumeState: null,
+    });
+  });
 }
 
 /**
@@ -444,6 +451,7 @@ async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, opt
   const sessionMode = Boolean(opts.sessionMode);
   const resumeState = opts.resumeState || null;
   const seekToMs = Math.max(0, Number(opts.seekToMs) || 0);
+  const preferClient = opts.preferClient || null;
   const videoId = extractYoutubeVideoId(trackUrl);
   if (!videoId) throw new Error('Invalid YouTube URL for SABR: ' + trackUrl);
 
@@ -460,15 +468,19 @@ async function createYoutubeSabrStreamUnlocked(innertube, trackUrl, botName, opt
     accountInfo?.contents?.contents?.[0]?.endpoint?.payload?.supportedTokens?.[2]?.datasyncIdToken
       ?.datasyncIdToken ?? innertube.session.context.client.visitorData;
 
-  const minter = await getWebPoMinter(innertube);
+  const minter = await getWebPoMinter(innertube, {
+    forceRefresh: Boolean(opts.forceBotGuardRefresh) || seekToMs > 30_000,
+  });
   const contentPoToken = await minter.mint(videoId);
   const poToken = await minter.mint(dataSyncId);
 
-  // Try several InnerTube clients — WEB often works with a browser cookie when
-  // the default session client returns empty streaming_data on datacenter IPs.
-  const infoClients = ['WEB', 'MWEB', 'ANDROID_VR', 'ANDROID'];
+  // Rotate clients across resilient sessions — mid-track seeks often need a fresh ABR URL shape.
+  const infoClients = ['WEB', 'MWEB', 'ANDROID_VR', 'ANDROID', 'TV'];
+  const orderedClients = preferClient
+    ? [preferClient, ...infoClients.filter((c) => c !== preferClient)]
+    : infoClients;
   let metadata = null;
-  for (const client of infoClients) {
+  for (const client of orderedClients) {
     const info = await innertube.getBasicInfo(videoId, { client }).catch(() => null);
     const uCfg =
       info?.player_config?.media_common_config?.media_ustreamer_request_config
