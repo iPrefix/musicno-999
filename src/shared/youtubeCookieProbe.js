@@ -39,7 +39,20 @@ async function probeYoutubeCookie() {
   }
 
   const { Innertube } = require('youtubei.js');
-  const yt = await Innertube.create({ cookie, retrieve_player: true });
+  const { createYoutubeFetch } = require('discord-player-youtubei');
+  const { getYoutubeProxyAgent, hasYoutubeProxy } = require('./youtubeProxy');
+  const proxy = getYoutubeProxyAgent();
+  const yt = await Innertube.create({
+    cookie,
+    retrieve_player: true,
+    ...(proxy ? { fetch: createYoutubeFetch({ proxy }) } : {}),
+  });
+  if (!hasYoutubeProxy()) {
+    console.warn(
+      '[youtube] ⚠️ YOUTUBE_PROXY is not set. On Cybrancee, songs typically cut at ~60s ' +
+        'even with a valid cookie. Add a residential proxy for full playback.',
+    );
+  }
 
   let info = null;
   let clientUsed = null;

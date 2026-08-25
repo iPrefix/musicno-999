@@ -1,9 +1,8 @@
 /**
  * Resolve a playable YouTube audio stream with an explicit fallback chain.
  *
- * On Cybrancee, googlevideo hard-caps each fetch at ~900KB (~20s). Adaptive
- * URL refresh cannot continue past that byte offset. SABR dies at the same
- * point but supports resume via saved state — use resilient multi-session SABR.
+ * On Cybrancee without a residential proxy, YouTube hard-caps ~60s per session.
+ * With YOUTUBE_PROXY, Adaptive/direct paths often work for the full track.
  */
 const {
   extractYoutubeVideoId,
@@ -14,8 +13,10 @@ const {
 const { createYoutubeSabrStream, ensureYoutubePlayer, getWebPoMinter } = require('./youtubeSabrStream');
 const { createResilientSabrStream } = require('./youtubeSabrResilient');
 const { tryAdaptivePoStream } = require('./youtubeAdaptiveStream');
+const { tryHostFilePlayStream } = require('./youtubeHostFileStream');
 const { waitForStreamData } = require('./streamWatchdog');
 const { isNativeYoutubeStream } = require('./audioNodeOptions');
+const { hasYoutubeProxy } = require('./youtubeProxy');
 
 async function mintVisitorPoToken(innertube) {
   const accountInfo = await innertube.account.getInfo().catch(() => null);
@@ -26,25 +27,18 @@ async function mintVisitorPoToken(innertube) {
 }
 
 function watchdogOptsFor(label) {
-  if (/resilient/i.test(label)) {
-    return { minBytes: 16 * 1024, stableMs: 400 };
+  if (/resilient|host file/i.test(label)) {
+    return { minBytes: 8 * 1024, stableMs: 300 };
   }
   if (/^SABR/i.test(label)) {
-    return { minBytes: 64 * 1024, stableMs: 2500 };
+    return { minBytes: 32 * 1024, stableMs: 800 };
   }
   if (/^Adaptive/i.test(label)) {
-    return { minBytes: 32 * 1024, stableMs: 500 };
+    return { minBytes: 16 * 1024, stableMs: 300 };
   }
   return { minBytes: 8 * 1024, stableMs: 0 };
 }
 
-/**
- * @param {object} opts
- * @param {import('youtubei.js').Innertube} opts.innertube
- * @param {{ url: string, title?: string }} opts.track
- * @param {string} opts.botName
- * @returns {Promise<import('node:stream').Readable>}
- */
 async function resolveYoutubeStream({ innertube, track, botName }) {
   const videoId = extractYoutubeVideoId(track.url);
   if (!videoId || videoId.length < 11) {
@@ -60,16 +54,24 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
   }
 
   const onHost = isNativeYoutubeStream();
+  const proxy = hasYoutubeProxy();
 
   /** @type {Array<[string, () => Promise<import('node:stream').Readable|null>]>} */
   let steps;
-  if (onHost) {
-    // Resilient SABR first — only path that can finish a track past the ~900KB cap.
+  if (onHost && proxy) {
+    // Proxy unlocks googlevideo — prefer full download / Adaptive over SABR chunks.
     steps = [
+      ['host file download', () => tryHostFilePlayStream(innertube, track.url, botName)],
+      ['Adaptive PoToken', () => tryAdaptivePoStream(innertube, track.url, botName)],
       [
-        'SABR resilient',
-        () => createResilientSabrStream(innertube, track.url, botName),
+        'innertube.download',
+        () => tryDownloadStream(innertube, videoId, { poToken, botName }),
       ],
+      ['SABR resilient', () => createResilientSabrStream(innertube, track.url, botName)],
+    ];
+  } else if (onHost) {
+    steps = [
+      ['SABR resilient', () => createResilientSabrStream(innertube, track.url, botName)],
       ['SABR (PoToken)', () => createYoutubeSabrStream(innertube, track.url, botName)],
     ];
   } else {
@@ -95,7 +97,7 @@ async function resolveYoutubeStream({ innertube, track, botName }) {
         console.warn(`[${botName}] YouTube ${msg}`);
         continue;
       }
-      const readyStream = await waitForStreamData(stream, 15_000, label, watchdogOptsFor(label));
+      const readyStream = await waitForStreamData(stream, 12_000, label, watchdogOptsFor(label));
       console.log(`[${botName}] YouTube stream via ${label}: ${track.url}`);
       return readyStream;
     } catch (err) {

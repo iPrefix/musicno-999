@@ -10,6 +10,7 @@ const { resolveYoutubeStream } = require('./shared/youtubeResolveStream');
 const { registerWillAutoPlay } = require('./shared/autoplayPick');
 const { withMusicAudio, isNativeYoutubeStream, PLAY_VOLUME } = require('./shared/audioNodeOptions');
 const { loadYoutubeCookie } = require('./shared/youtubeCookie');
+const { getYoutubeProxyAgent, hasYoutubeProxy } = require('./shared/youtubeProxy');
 const { forceHighQualityOpus } = require('./shared/opusQuality');
 const { waitForVoiceReady } = require('./shared/voiceReady');
 
@@ -92,11 +93,22 @@ async function createMusicBot(token, botName) {
         youtubeOptions.cookie = cookie;
         console.log(`[${botName}] YouTube cookie loaded (auth mode, ${cookie.length} chars)`);
       }
+      const proxyAgent = getYoutubeProxyAgent();
+      if (proxyAgent) {
+        youtubeOptions.proxy = proxyAgent;
+      } else if (useNativeStream) {
+        console.warn(
+          `[${botName}] ⚠️ No YOUTUBE_PROXY set — Cybrancee IP is capped by YouTube (~60s). ` +
+            `Set YOUTUBE_PROXY=http://user:pass@host:port for full songs.`,
+        );
+      }
       await player.extractors.register(YoutubeExtractor, youtubeOptions);
 
       console.log(
         useNativeStream
-          ? `[${botName}] YouTube: host mode (SABR resilient multi-session)`
+          ? hasYoutubeProxy()
+            ? `[${botName}] YouTube: host mode (proxy + SABR)`
+            : `[${botName}] YouTube: host mode (SABR resilient — needs YOUTUBE_PROXY for full songs)`
           : `[${botName}] YouTube: local chain (FFmpeg → Adaptive → download → SABR)`,
       );
       await player.extractors.register(SoundCloudExtractor, {});

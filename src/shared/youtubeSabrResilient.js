@@ -1,13 +1,6 @@
 /**
- * Resilient SABR playback for datacenter IPs that kill each session mid-song.
- *
- * Cybrancee evidence:
- *   - Session from 0 often yields ~60s of PCM then dies
- *   - Seek resume can add more (~10s) then may stall
- *   - getState() resume is unreliable — use PCM-based seek only
- *
- * When a seek returns 0ms: backstep the seek, refresh BotGuard, rotate client,
- * wait for rate-limit cooldown, then retry.
+ * Resilient SABR: chain short sessions with PCM-based seek.
+ * Fail over FAST when YouTube kills the session (no long retry storms).
  */
 const { PassThrough } = require('node:stream');
 const { createYoutubeSabrSession } = require('./youtubeSabrStream');
@@ -32,7 +25,6 @@ function pipePcmToPass(proc, pcmPass, onBytes) {
       settled = true;
       resolve();
     };
-
     proc.stdout.on('data', (chunk) => {
       if (!chunk?.length || pcmPass.destroyed) return;
       onBytes?.(chunk.length);
@@ -48,12 +40,9 @@ function pipePcmToPass(proc, pcmPass, onBytes) {
   });
 }
 
-/**
- * @returns {Promise<import('node:stream').Readable>}
- */
 async function createResilientSabrStream(innertube, trackUrl, botName) {
   const pcmPass = new PassThrough();
-  const wavOut = streamPcmThroughWavFfmpeg(pcmPass, { prebufferSeconds: 1 });
+  const wavOut = streamPcmThroughWavFfmpeg(pcmPass, { prebufferSeconds: 0.5 });
 
   const runner = (async () => {
     let seekToMs = 0;
@@ -76,13 +65,13 @@ async function createResilientSabrStream(innertube, trackUrl, botName) {
         });
       } catch (err) {
         console.warn(
-          `[${botName}] SABR resilient session ${session} start failed:`,
+          `[${botName}] SABR session ${session} start failed:`,
           err?.message || err,
         );
         stalledSessions += 1;
-        if (stalledSessions >= 8) break;
-        seekToMs = Math.max(0, seekToMs - 5000 * stalledSessions);
-        await sleep(2000 * stalledSessions);
+        if (stalledSessions >= 6) break;
+        seekToMs = Math.max(0, seekToMs - 8000);
+        await sleep(400);
         continue;
       }
 
@@ -93,57 +82,41 @@ async function createResilientSabrStream(innertube, trackUrl, botName) {
       await pipePcmToPass(pcmProc, pcmPass, (n) => {
         sessionPcmBytes += n;
       });
-
       try {
         handle.abort();
       } catch {
         /* ignore */
       }
 
-      // Discount a little trailing PCM — truncated SABR webm can decode junk at the end.
       const rawSessionMs = Math.floor(sessionPcmBytes / PCM_BYTES_PER_MS);
-      const sessionMs = Math.max(0, rawSessionMs >= 3000 ? rawSessionMs - 500 : rawSessionMs);
+      const sessionMs = Math.max(0, rawSessionMs >= 3000 ? rawSessionMs - 400 : rawSessionMs);
       const totalMs = seekToMs + sessionMs;
       console.log(
-        `[${botName}] SABR resilient session ${session}: +${sessionMs}ms pcm ` +
-          `(now ${totalMs}ms` +
-          (durationMs ? ` / ${durationMs}ms` : '') +
-          `, seek ${seekToMs}ms, client ${preferClient})`,
+        `[${botName}] SABR session ${session}: +${sessionMs}ms (now ${totalMs}` +
+          (durationMs ? `/${durationMs}` : '') +
+          `ms)`,
       );
 
-      if (durationMs > 0 && totalMs >= durationMs - 1500) {
-        console.log(`[${botName}] SABR resilient: reached end of track`);
-        break;
-      }
+      if (durationMs > 0 && totalMs >= durationMs - 1500) break;
 
-      if (sessionMs < 1500) {
+      if (sessionMs < 1200) {
         stalledSessions += 1;
-        // Walk backwards — this seek position is blocked; earlier ones may still work.
-        const back = Math.min(20_000, 4000 + stalledSessions * 4000);
-        const prevSeek = seekToMs;
-        seekToMs = Math.max(0, seekToMs - back);
-        console.warn(
-          `[${botName}] SABR resilient: 0ms at seek ${prevSeek} — ` +
-            `backstep to ${seekToMs}ms, BotGuard refresh, wait (${stalledSessions}/10)`,
-        );
-        if (stalledSessions >= 10) break;
-        await sleep(2500 + stalledSessions * 1500);
+        seekToMs = Math.max(0, seekToMs - 8000);
+        if (stalledSessions >= 6) break;
+        await sleep(300);
         continue;
       }
 
       stalledSessions = 0;
-      // Small overlap so the next chunk joins cleanly.
-      seekToMs = Math.max(0, totalMs - 750);
-      // Short sessions near the rate-limit need a cooldown before the next seek.
-      const cool = sessionMs < 15_000 ? 2500 : 600;
-      await sleep(cool);
+      seekToMs = Math.max(0, totalMs - 500);
+      await sleep(150);
     }
 
     if (!pcmPass.destroyed) pcmPass.end();
   })();
 
   runner.catch((err) => {
-    console.warn(`[${botName}] SABR resilient runner error:`, err?.message || err);
+    console.warn(`[${botName}] SABR resilient error:`, err?.message || err);
     if (!pcmPass.destroyed) pcmPass.destroy(err);
   });
 

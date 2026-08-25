@@ -18,8 +18,9 @@ const YOUTUBE_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
 const SABR_OPTIONS = {
   audioQuality: 'AUDIO_QUALITY_MEDIUM',
   enabledTrackTypes: EnabledTrackTypes.AUDIO_ONLY,
-  maxRetries: 12,
-  stallDetectionMs: 20_000,
+  // Fail fast — Cybrancee kills the session anyway; long retries = long silence.
+  maxRetries: 2,
+  stallDetectionMs: 12_000,
 };
 
 let domWindow;
