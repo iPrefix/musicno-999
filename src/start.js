@@ -7,6 +7,21 @@ const createRadioBot = require('./createRadioBot');
 const musicHandler = require('./shared/musicHandler');
 const fleetRegistry = require('./shared/fleetRegistry');
 
+// googlevideo SABR can reject a floating background promise mid-song. Without
+// this guard, Node exits and Cybrancee marks the server offline.
+process.on('unhandledRejection', (reason) => {
+  const msg = reason?.message || String(reason || '');
+  if (
+    /No media parts|No valid parts|SabrStream|ustreamer|PoToken|stream protection|APF:Failed/i.test(
+      msg,
+    )
+  ) {
+    console.warn('[process] Swallowed SABR unhandledRejection (track ended):', msg.slice(0, 200));
+    return;
+  }
+  console.error('[process] unhandledRejection:', reason);
+});
+
 // Pass fleet registry into music handler for smart routing
 musicHandler.setFleetRegistry(fleetRegistry);
 

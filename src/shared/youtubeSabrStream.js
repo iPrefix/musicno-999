@@ -228,10 +228,19 @@ function toNodeReadable(webStream) {
           }
         }
       }
+      if (!nodeStream.destroyed) nodeStream.end();
+    } catch (err) {
+      if (!nodeStream.destroyed) nodeStream.destroy(err);
     } finally {
-      nodeStream.end();
+      try {
+        reader.releaseLock?.();
+      } catch {
+        /* ignore */
+      }
     }
-  })();
+  })().catch((err) => {
+    if (!nodeStream.destroyed) nodeStream.destroy(err);
+  });
   return nodeStream;
 }
 
@@ -273,34 +282,58 @@ async function startSabrFromConfig(innertube, videoId, botName, config) {
     },
   });
 
+  // googlevideo's SabrStream.start() does:
+  //   this.setupStreamingProcess(...).then();
+  // with NO .catch(). Mid-song failures (PoToken / "No media parts") then become
+  // unhandled rejections and crash the whole Node process on Cybrancee.
+  // Wrap the background loop so errors only end this track's stream.
+  const setupFn = serverAbrStream.setupStreamingProcess.bind(serverAbrStream);
+  serverAbrStream.setupStreamingProcess = (...args) =>
+    setupFn(...args).catch((err) => {
+      const msg = err?.message || String(err);
+      console.warn(`[${botName}] SABR stream ended early: ${msg}`);
+    });
+
   let protectionFailureCount = 0;
   let lastStatus = null;
   serverAbrStream.on('streamProtectionStatusUpdate', async (statusUpdate) => {
-    if (statusUpdate.status !== lastStatus) lastStatus = statusUpdate.status;
-    if (statusUpdate.status === 2) {
-      protectionFailureCount = Math.min(protectionFailureCount + 1, 10);
-      try {
-        const rotationMinter = await getWebPoMinter(innertube, {
-          forceRefresh: protectionFailureCount >= 3,
-        });
-        serverAbrStream.setPoToken(rotationMinter.generatePlaceholder(videoId));
-        serverAbrStream.setPoToken(await rotationMinter.mint(videoId));
-      } catch (err) {
-        if (protectionFailureCount === 1 || protectionFailureCount % 5 === 0) {
-          console.warn(`[${botName}] SABR PoToken rotation failed:`, err.message);
+    try {
+      if (statusUpdate.status !== lastStatus) lastStatus = statusUpdate.status;
+      if (statusUpdate.status === 2) {
+        protectionFailureCount = Math.min(protectionFailureCount + 1, 10);
+        try {
+          const rotationMinter = await getWebPoMinter(innertube, {
+            forceRefresh: protectionFailureCount >= 3,
+          });
+          serverAbrStream.setPoToken(rotationMinter.generatePlaceholder(videoId));
+          serverAbrStream.setPoToken(await rotationMinter.mint(videoId));
+        } catch (err) {
+          if (protectionFailureCount === 1 || protectionFailureCount % 5 === 0) {
+            console.warn(`[${botName}] SABR PoToken rotation failed:`, err.message);
+          }
         }
+      } else if (statusUpdate.status === 3) {
+        console.warn(`[${botName}] SABR stream protection rejected token — resetting BotGuard`);
+        resetBotGuardState();
+      } else {
+        protectionFailureCount = 0;
       }
-    } else if (statusUpdate.status === 3) {
-      console.warn(`[${botName}] SABR stream protection rejected token — resetting BotGuard`);
-      resetBotGuardState();
-    } else {
-      protectionFailureCount = 0;
+    } catch (err) {
+      console.warn(`[${botName}] SABR protection handler error:`, err?.message || err);
     }
   });
 
   const { audioStream } = await serverAbrStream.start(SABR_OPTIONS);
   console.log(`[${botName}] SABR stream started for ${videoId}`);
-  return toNodeReadable(audioStream);
+  const nodeStream = toNodeReadable(audioStream);
+  nodeStream.on('close', () => {
+    try {
+      serverAbrStream.abort?.();
+    } catch {
+      /* ignore */
+    }
+  });
+  return nodeStream;
 }
 
 /**
